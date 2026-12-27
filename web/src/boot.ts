@@ -51,7 +51,7 @@ import { sanitizeManifestSettings, type ProfileManifest } from "./archive.ts";
 import { createLocalBrowserStorage, type ExportedDiskData } from "./profile-storage.ts";
 import { getAccessToken } from "./auth-client.ts";
 import {
-	loadDriveAutoSaveMinutes, saveDriveAutoSaveMinutes, sha256Hex, shouldSkipDriveAutoSave,
+	loadDriveAutoSaveMinutes, saveDriveAutoSaveMinutes, setDriveActivity, sha256Hex, shouldSkipDriveAutoSave,
 	type DriveAutoSaveMinutes, type DriveAutoSaveStatus,
 } from "./drive-autosave.ts";
 import { DriveApiError, GoogleDriveBackupClient } from "./drive-backup.ts";
@@ -812,10 +812,14 @@ export function start(): void {
 				autoSaveBackoffUntil = 0;
 				emitAutoSave({ state: "unchanged", lastCheckedAt: Date.now(), message: "No changes since last Drive save (0 API calls)" });
 			} else {
-				const saved = await driveClient().saveBackup(manifest, disk, null, (step) => ui.hostLog(`[host] drive auto-save: ${step}`));
+				const saved = await driveClient().saveBackup(manifest, disk, null, (step) => {
+					setDriveActivity(`Drive auto-save: ${step}`, "active");
+					ui.hostLog(`[host] drive auto-save: ${step}`);
+				});
 				autoSaveLastHash = hash;
 				autoSaveBackoffMs = 0;
 				autoSaveBackoffUntil = 0;
+				setDriveActivity(`Auto-saved to Drive (${fmtSize(disk.byteLength)})`, "ok");
 				emitAutoSave({ state: "saved", lastSavedAt: saved.exportedAt, lastCheckedAt: Date.now(), message: `Auto-saved (${fmtSize(disk.byteLength)})` });
 				ui.hostLog(`[host] drive auto-save: saved "${manifest.name}" (${fmtSize(disk.byteLength)})`);
 			}
@@ -824,11 +828,13 @@ export function start(): void {
 			if (isQuota) {
 				autoSaveBackoffMs = Math.min(60 * 60_000, Math.max(5 * 60_000, autoSaveBackoffMs * 2));
 				autoSaveBackoffUntil = Date.now() + autoSaveBackoffMs;
+				setDriveActivity(`Drive rate limit — paused ${Math.round(autoSaveBackoffMs / 60_000)}m`, "err", 4000);
 				emitAutoSave({ state: "paused", message: `Drive rate limit hit — paused for ${Math.round(autoSaveBackoffMs / 60_000)} min` });
 				ui.hostLog(`[host] drive auto-save paused (rate limit): ${(e as Error).message}`);
 				scheduleAutoSave(autoSaveBackoffMs);
 				return;
 			}
+			setDriveActivity("Drive auto-save failed", "err", 4000);
 			emitAutoSave({ state: "error", message: `Auto-save failed: ${(e as Error)?.message ?? e}` });
 			ui.hostLog(`[host] drive auto-save failed: ${(e as Error)?.message ?? e}`);
 		} finally {
@@ -856,28 +862,48 @@ export function start(): void {
 	if (autoSaveMinutes > 0) scheduleAutoSave();
 	KW.backupToDrive = async (opts = {}) => {
 		autoSaveInFlight = true;
+		setDriveActivity("Preparing Google Drive backup…", "active");
 		try {
 			const { manifest, disk, snapshot } = await buildBackupPayload(activeProfile, Boolean(opts.includeSnapshot));
-			const saved = await driveClient().saveBackup(manifest, disk, snapshot, (step) => ui.hostLog(`[host] drive backup: ${step}`));
+			const saved = await driveClient().saveBackup(manifest, disk, snapshot, (step) => {
+				setDriveActivity(step, "active");
+				ui.hostLog(`[host] drive backup: ${step}`);
+			});
 			if (!snapshot) {
 				autoSaveLastHash = await sha256Hex(disk);
 				emitAutoSave({ state: "saved", lastSavedAt: saved.exportedAt, message: `Saved (${fmtSize(disk.byteLength)})` });
 			}
+			setDriveActivity(`Saved "${manifest.name}" to Drive`, "ok");
 			ui.hostLog(`[host] drive backup: saved "${manifest.name}" (${fmtSize(disk.byteLength)} disk${snapshot ? `, ${fmtSize(snapshot.byteLength)} session` : ""})`);
 			return saved;
+		} catch (e) {
+			setDriveActivity(`Drive backup failed: ${(e as Error)?.message ?? e}`, "err", 5000);
+			throw e;
 		} finally {
 			autoSaveInFlight = false;
 		}
 	};
 	KW.restoreFromDrive = async (summary, opts = {}) => {
-		const decoded = await driveClient().loadBackup(summary, (step) => ui.hostLog(`[host] drive restore: ${step}`));
-		if (decoded.manifest.profileId !== summary.profileId) {
-			throw new Error("Drive backup manifest profileId does not match the selected backup entry");
+		setDriveActivity(`Restoring "${summary.name}" from Drive…`, "active");
+		try {
+			const decoded = await driveClient().loadBackup(summary, (step) => {
+				setDriveActivity(`Restoring: ${step}`, "active");
+				ui.hostLog(`[host] drive restore: ${step}`);
+			});
+			if (decoded.manifest.profileId !== summary.profileId) {
+				throw new Error("Drive backup manifest profileId does not match the selected backup entry");
+			}
+			setDriveActivity(`Importing "${decoded.manifest.name}"…`, "active");
+			const targetProfileId = opts.asNewProfile ? undefined : (
+				(await KW.profiles!.list()).some((p) => p.id === summary.profileId) ? summary.profileId : undefined
+			);
+			const res = await KW.profiles!.importDecodedArchive!(decoded, { targetProfileId, name: decoded.manifest.name });
+			setDriveActivity(`Restored "${res.profile.name}"`, "ok");
+			return res;
+		} catch (e) {
+			setDriveActivity(`Restore failed: ${(e as Error)?.message ?? e}`, "err", 5000);
+			throw e;
 		}
-		const targetProfileId = opts.asNewProfile ? undefined : (
-			(await KW.profiles!.list()).some((p) => p.id === summary.profileId) ? summary.profileId : undefined
-		);
-		return KW.profiles!.importDecodedArchive!(decoded, { targetProfileId, name: decoded.manifest.name });
 	};
 
 	// --- terminal -------------------------------------------------------------

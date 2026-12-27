@@ -7,7 +7,7 @@ import { encodeKwProfile } from "../archive.ts";
 import { fetchAuthStatus, getAccessToken, logoutGoogle, startGoogleLogin } from "../auth-client.ts";
 import { allowLeave } from "../autosuspend.ts";
 import { GoogleDriveBackupClient, type DriveBackupSummary } from "../drive-backup.ts";
-import { DRIVE_AUTOSAVE_OPTIONS, type DriveAutoSaveStatus } from "../drive-autosave.ts";
+import { DRIVE_AUTOSAVE_OPTIONS, setDriveActivity, type DriveAutoSaveStatus } from "../drive-autosave.ts";
 import { KW } from "../kw.ts";
 import { DEFAULT_PROFILE_ID, type ProfileRecord } from "../profiles.ts";
 import { H3 } from "./AppShell.tsx";
@@ -250,13 +250,16 @@ export function SessionProfiles() {
 		const taken = summary.exportedAt > 0 ? ` taken ${new Date(summary.exportedAt).toLocaleString()}` : "";
 		if (!confirm(`Delete Google Drive backup "${summary.name}"${taken}? Your local browser data will not be touched.`)) return;
 		setBusy("Deleting from Google Drive…");
+		setDriveActivity(`Deleting "${summary.name}" from Drive…`, "active");
 		setNote(null);
 		try {
 			const client = new GoogleDriveBackupClient({ getToken: async (o) => (await getAccessToken(o)).accessToken });
 			await client.deleteBackup(summary);
 			setBackups((prev) => prev.filter((b) => b.manifestFileId !== summary.manifestFileId));
+			setDriveActivity(`Deleted "${summary.name}" from Drive`, "ok");
 			setNote(`Deleted Google Drive backup "${summary.name}". Local browser data is unchanged.`);
 		} catch (e) {
+			setDriveActivity("Drive delete failed", "err", 4000);
 			setNote(`Drive delete failed: ${(e as Error)?.message ?? e}`);
 		} finally {
 			setBusy(null);
@@ -265,15 +268,18 @@ export function SessionProfiles() {
 
 	const downloadDriveBackup = async (summary: DriveBackupSummary) => {
 		setBusy("Downloading backup from Drive…");
+		setDriveActivity(`Downloading "${summary.name}" from Drive…`, "active");
 		setNote(null);
 		try {
 			const client = new GoogleDriveBackupClient({ getToken: async (o) => (await getAccessToken(o)).accessToken });
-			const decoded = await client.loadBackup(summary);
+			const decoded = await client.loadBackup(summary, (step) => setDriveActivity(`Downloading: ${step}`, "active"));
 			const packed = encodeKwProfile(decoded.manifest, decoded.disk, decoded.snapshot);
 			const safe = summary.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-|-$/g, "") || "profile";
 			downloadBlob(new Blob([packed as Uint8Array<ArrayBuffer>], { type: "application/octet-stream" }), `${safe}.kwprofile`);
+			setDriveActivity(`Downloaded "${summary.name}"`, "ok");
 			setNote(`Downloaded "${summary.name}" (${fmtBytes(packed.byteLength)}).`);
 		} catch (e) {
+			setDriveActivity("Drive download failed", "err", 4000);
 			setNote(`Drive download failed: ${(e as Error)?.message ?? e}`);
 		} finally {
 			setBusy(null);

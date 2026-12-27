@@ -73,6 +73,37 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
 
 export type AutoSaveSkipReason = "disabled" | "unsigned" | "not-running" | "offline" | "busy" | "backoff";
 
+export type DriveActivityTone = "active" | "ok" | "err";
+export interface DriveActivityState {
+	text: string;
+	tone: DriveActivityTone;
+}
+
+let currentActivity: DriveActivityState | null = null;
+let activityClearTimer: ReturnType<typeof setTimeout> | null = null;
+const activityListeners = new Set<(state: DriveActivityState | null) => void>();
+
+/** Publish a non-intrusive top-right Drive activity pill update (auto-clears ok/err). */
+export function setDriveActivity(text: string | null, tone: DriveActivityTone = "active", autoClearMs = 3000): void {
+	if (activityClearTimer !== null) { clearTimeout(activityClearTimer); activityClearTimer = null; }
+	currentActivity = text ? { text, tone } : null;
+	for (const fn of activityListeners) fn(currentActivity);
+	if (text && tone !== "active" && autoClearMs > 0) {
+		activityClearTimer = setTimeout(() => {
+			activityClearTimer = null;
+			currentActivity = null;
+			for (const fn of activityListeners) fn(null);
+		}, autoClearMs);
+	}
+}
+
+/** Subscribe to top-right Drive activity pill updates. */
+export function subscribeDriveActivity(listener: (state: DriveActivityState | null) => void): () => void {
+	activityListeners.add(listener);
+	listener(currentActivity);
+	return () => { activityListeners.delete(listener); };
+}
+
 export function shouldSkipDriveAutoSave(state: {
 	minutes: DriveAutoSaveMinutes;
 	signedIn: boolean;
