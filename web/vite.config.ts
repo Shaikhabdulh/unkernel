@@ -271,6 +271,8 @@ export default defineConfig({
 				// The images on the Node server (the dev server answers them in
 				// kernelPlugin() before Nitro sees them; Vercel's CDN serves them).
 				{ route: "/distros/**", handler: "./server/distros.ts" },
+				// Same-origin Debian apt proxy so apt works without mirror.unkernel.dev.
+				{ route: "/deb/**", handler: "./server/deb.ts" },
 				// Same-origin GitHub release asset proxy for Range/COEP loading on *.workers.dev.
 				{ route: "/release/**", handler: "./server/release.ts" },
 				// Stateless Google OAuth 2.0 + PKCE endpoints (server/auth-google.ts).
@@ -302,6 +304,7 @@ export default defineConfig({
 				// so a 404 is never cached for a year).
 				"/distros/**": { headers: { "cross-origin-resource-policy": "same-origin" } },
 				"/release/**": { headers: { "cross-origin-resource-policy": "same-origin" } },
+				"/deb/**": { headers: { "cross-origin-resource-policy": "same-origin" } },
 				"/api/auth/**": { headers: { "cache-control": "no-store" } },
 				"/api/admin/**": { headers: { "cache-control": "no-store" } },
 				"/admin": { headers: { "cache-control": "no-store" } },
