@@ -4,7 +4,7 @@
 // Never mutates D1 or accepts non-GET methods.
 import {
 	isAdminSession, isValidAccessEvent, parseUserSort, queryAdminEvents,
-	queryAdminOverview, queryAdminUsers, type D1DatabaseLike,
+	queryAdminOverview, queryAdminUsers, type AccessEventType, type D1DatabaseLike,
 } from "./access-db.ts";
 import { parseCookies, unsealCookie, type AuthEnv, type AuthSession } from "./auth-crypto.ts";
 
@@ -84,14 +84,18 @@ export async function handleAdminApi(
 		if (route === "/events") {
 			if (!db) return json({ error: "D1 database binding (DB) is not configured", dbBound: false }, 503);
 			const rawEvent = url.searchParams.get("event")?.trim() ?? "";
-			if (rawEvent && !isValidAccessEvent(rawEvent)) {
-				return json({ error: `Invalid event filter: ${rawEvent}` }, 400);
+			let eventFilter: AccessEventType | null = null;
+			if (rawEvent) {
+				if (!isValidAccessEvent(rawEvent)) {
+					return json({ error: `Invalid event filter: ${rawEvent}` }, 400);
+				}
+				eventFilter = rawEvent;
 			}
 			const sub = url.searchParams.get("sub")?.trim() || null;
 			const limit = parseIntParam(url.searchParams.get("limit"));
 			const offset = parseIntParam(url.searchParams.get("offset"));
 			return json(await queryAdminEvents(db, {
-				event: rawEvent ? rawEvent : null,
+				event: eventFilter,
 				sub,
 				limit,
 				offset,

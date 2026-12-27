@@ -125,7 +125,7 @@ export async function unsealCookie<T>(token: string | undefined, secret: Uint8Ar
 	combined.set(tag, ct.byteLength);
 	try {
 		const key = await importAesKey(secret, "decrypt");
-		const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, combined);
+		const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv as Uint8Array<ArrayBuffer> }, key, combined);
 		const parsed: unknown = JSON.parse(dec.decode(pt));
 		return parsed && typeof parsed === "object" ? parsed as T : null;
 	} catch {

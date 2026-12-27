@@ -65,7 +65,7 @@ function fakeDriveServer() {
 
 		if (url.pathname.startsWith("/upload/drive/v3/files")) {
 			const patchId = /^\/upload\/drive\/v3\/files\/([^/]+)$/.exec(url.pathname)?.[1];
-			const bodyBytes = init?.body instanceof Uint8Array
+			const bodyBytes: Uint8Array = init?.body instanceof Uint8Array
 				? init.body
 				: new TextEncoder().encode(String(init?.body ?? ""));
 			// Extract metadata JSON and raw payload bytes from multipart/related body.
@@ -77,7 +77,7 @@ function fakeDriveServer() {
 			const endBoundary = latin.lastIndexOf("\r\n--");
 			const id = patchId ?? `f${seq++}`;
 			const existing = patchId ? files.get(patchId) : undefined;
-			const bytes = idx >= 0 && endBoundary > idx
+			const bytes: Uint8Array = idx >= 0 && endBoundary > idx
 				? bodyBytes.slice(idx + marker.length, endBoundary)
 				: new Uint8Array(0);
 			const rec: FakeFile = {

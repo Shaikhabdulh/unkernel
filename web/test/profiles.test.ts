@@ -22,7 +22,7 @@ function fakeStorage(initial: Record<string, string> = {}) {
 }
 
 test("empty or corrupt storage always provides the default profile mapped to kwdata", () => {
-	for (const init of [{}, { [PROFILES_KEY]: "{bad json" }, { [PROFILES_KEY]: "null" }]) {
+	for (const init of [{}, { [PROFILES_KEY]: "{bad json" }, { [PROFILES_KEY]: "null" }] as Record<string, string>[]) {
 		const s = fakeStorage(init);
 		const reg = loadRegistry(s);
 		assert.equal(reg.activeId, DEFAULT_PROFILE_ID);
