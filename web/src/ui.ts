@@ -9,6 +9,7 @@
 import { flushSync } from "react-dom";
 import { RESUME_AUTO, RESUME_BY_HAND, RESUME_FRESH, allowLeave, resumeAskedFor, resumeRequestKind, type ResumeRequest } from "./autosuspend.ts";
 import { DATA_SIZE_DEFAULT, DEFAULT_CMDLINE, DEFAULT_DISTRO, SETTING_NAMES, glDefault, saveSettings, swapDefault, type Config } from "./config.ts";
+import { openSuspendDrivePrompt } from "./drive-autosave.ts";
 import { KW, type KWError } from "./kw.ts";
 import { store } from "./prefs.ts";
 import { initStore, isRunning, isUp, phase, type Ask, type PadLayout, type CheckResult, type Options, type Phase, type State, type SuspendStep, type UiState } from "./store.ts";
@@ -407,10 +408,11 @@ export function createUi(cfg: Config) {
 		 * does it: KW.suspend). Nothing to confirm: the machine stops only once its
 		 * session is stored, and Resume (or the next load) brings it back.
 		 */
-		suspend() {
+		suspend(opts?: { skipDrivePrompt?: boolean }) {
 			const s = $.get();
 			if (!KW.suspend || !isRunning(s)) { ui.toast("Suspend works once the system runs"); return; }
 			if (phase(s) === "suspending") return; // pressed twice
+			if (!opts?.skipDrivePrompt && KW.authConfigured && openSuspendDrivePrompt()) return;
 			// The Resume card says the rest (the size included), so this toast goes once it is saved.
 			const id = ui.toast("Suspending…", { ms: SUSPEND_TOAST_MS });
 			KW.suspend().then(() => ui.toastHide(id),

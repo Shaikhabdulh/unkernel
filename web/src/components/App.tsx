@@ -28,6 +28,7 @@ import { Launchpad } from "./Launcher.tsx";
 import { useBlank } from "./BootIndicator.tsx";
 import { Confirm, OtherTabCard, PasteDialog, ResumeCard, Toast } from "./Overlays.tsx";
 import { DriveActivityPill } from "./DriveActivity.tsx";
+import { SuspendDriveDialog } from "./SuspendDriveDialog.tsx";
 import { Apps } from "./Apps.tsx";
 import { TopBar } from "./TopBar.tsx";
 import { Wallpaper } from "./Wallpaper.tsx";
@@ -83,6 +84,7 @@ export function App() {
 			<Confirm />
 			<Toast />
 			<DriveActivityPill />
+			<SuspendDriveDialog />
 		</>
 	);
 }

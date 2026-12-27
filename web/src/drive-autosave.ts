@@ -123,6 +123,21 @@ export function subscribeDriveActivity(listener: (state: DriveActivityState | nu
 	return () => { activityListeners.delete(listener); };
 }
 
+const suspendPromptListeners = new Set<() => void>();
+
+/** Open the "Save to Google Drive?" popup before Suspend; returns false if no UI listener is mounted. */
+export function openSuspendDrivePrompt(): boolean {
+	if (suspendPromptListeners.size === 0) return false;
+	for (const fn of suspendPromptListeners) fn();
+	return true;
+}
+
+/** Subscribe to Suspend -> Drive prompt open requests. */
+export function subscribeSuspendDrivePrompt(listener: () => void): () => void {
+	suspendPromptListeners.add(listener);
+	return () => { suspendPromptListeners.delete(listener); };
+}
+
 export function shouldSkipDriveAutoSave(state: {
 	minutes: DriveAutoSaveMinutes;
 	signedIn: boolean;
