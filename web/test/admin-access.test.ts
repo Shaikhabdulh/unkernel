@@ -25,7 +25,9 @@ const SCHEMA_SQL =
 	+ "\n"
 	+ readFileSync(path.join(import.meta.dirname, "../migrations/0002_presence_and_2fa.sql"), "utf8")
 	+ "\n"
-	+ readFileSync(path.join(import.meta.dirname, "../migrations/0003_admin_2fa_enroll.sql"), "utf8");
+	+ readFileSync(path.join(import.meta.dirname, "../migrations/0003_admin_2fa_enroll.sql"), "utf8")
+	+ "\n"
+	+ readFileSync(path.join(import.meta.dirname, "../migrations/0004_admin_2fa_recovery.sql"), "utf8");
 // RFC 6238 Appendix B test vector key ("12345678901234567890" in Base32).
 const TOTP_BASE32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const HEX_SECRET = Buffer.from(Uint8Array.from({ length: 32 }, (_, i) => i)).toString("hex");
@@ -773,27 +775,84 @@ test("self-serve D1 2FA enrollment encrypts secrets, gates /admin, and respects 
 			authEnv, admins, db, now,
 		);
 		assert.equal(enableRes.status, 200);
+		const enableBody = await enableRes.json() as { recoveryCodes: string[] };
+		assert.equal(enableBody.recoveryCodes.length, 8);
+		for (const c of enableBody.recoveryCodes) assert.match(c, /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/);
 		const twoFaCookie = enableRes.headers.getSetCookie().find((c) => c.startsWith("kw_admin_2fa="))!.split(";")[0]!;
-		const rowAfter = raw.prepare("SELECT totp_enabled, totp_sealed, totp_pending_sealed FROM admin_2fa_guard WHERE sub = ?").get(adminSession.sub) as Record<string, unknown>;
+		const rowAfter = raw.prepare("SELECT totp_enabled, totp_sealed, totp_pending_sealed, totp_recovery_hashes FROM admin_2fa_guard WHERE sub = ?").get(adminSession.sub) as Record<string, unknown>;
 		assert.equal(rowAfter.totp_enabled, 1);
 		assert.equal(rowAfter.totp_pending_sealed, null);
 		assert.ok(typeof rowAfter.totp_sealed === "string" && !String(rowAfter.totp_sealed).includes(setup.secret));
+		assert.ok(!String(rowAfter.totp_recovery_hashes).includes(enableBody.recoveryCodes[0]!.replace("-", "")));
 
-		// Without 2FA cookie, /admin shows the 6-digit gate and rotating is blocked
+		// Without 2FA cookie, /admin shows the 6-digit gate + recovery key option and rotating is blocked
 		const gateHtml = await (await handleAdminPage(
 			new Request("https://example.test/admin", { headers: { cookie: adminCookie } }),
 			authEnv, admins, now, { configured: false, key: null }, db,
 		)).text();
 		assert.match(gateHtml, /totp-code/);
+		assert.match(gateHtml, /recovery key/i);
 		assert.equal((await handleAdminApi(
 			new Request("https://example.test/api/admin/2fa/setup", { method: "POST", headers: { cookie: adminCookie, origin: "https://example.test" } }),
 			authEnv, admins, db, now,
 		)).status, 403);
 
+		// One-time recovery key unlocks /admin once, decrements remaining to 7, and cannot be reused
+		const recUse = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/verify", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ recoveryCode: enableBody.recoveryCodes[0]!.toLowerCase() }),
+			}),
+			authEnv, admins, db, now,
+		);
+		assert.equal(recUse.status, 200);
+		assert.equal((await recUse.json() as { usedRecovery: boolean; remaining: number }).remaining, 7);
+		const recReplay = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/verify", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ recoveryCode: enableBody.recoveryCodes[0] }),
+			}),
+			authEnv, admins, db, now,
+		);
+		assert.equal(recReplay.status, 401);
+
+		// Overview reports remaining recovery keys
+		const ovAfter = await (await handleAdminApi(
+			new Request("https://example.test/api/admin/overview", { headers: { cookie: `${adminCookie}; ${twoFaCookie}` } }),
+			authEnv, admins, db, now,
+		)).json() as { twoFactor: { recoveryRemaining: number } };
+		assert.equal(ovAfter.twoFactor.recoveryRemaining, 7);
+
+		// Regenerate recovery keys replaces old unused keys with 8 new ones (needs fresh TOTP step)
+		const regenTime = now + 30_000;
+		const regenCode = await totpAtStep(key, Math.floor(regenTime / 1000 / 30));
+		const regenRes = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/recovery/regenerate", {
+				method: "POST",
+				headers: { cookie: `${adminCookie}; ${twoFaCookie}`, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ code: regenCode }),
+			}),
+			authEnv, admins, db, regenTime,
+		);
+		assert.equal(regenRes.status, 200);
+		const regenBody = await regenRes.json() as { recoveryCodes: string[] };
+		assert.equal(regenBody.recoveryCodes.length, 8);
+		// Old unused key [1] is now invalid
+		assert.equal((await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/verify", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ recoveryCode: enableBody.recoveryCodes[1] }),
+			}),
+			authEnv, admins, db, regenTime,
+		)).status, 401);
+
 		// With 2FA cookie, dashboard shows 2FA active & Security button (no innerHTML)
 		const dash = await (await handleAdminPage(
 			new Request("https://example.test/admin", { headers: { cookie: `${adminCookie}; ${twoFaCookie}` } }),
-			authEnv, admins, now, { configured: false, key: null }, db,
+			authEnv, admins, regenTime, { configured: false, key: null }, db,
 		)).text();
 		assert.match(dash, /2FA active/);
 		assert.match(dash, /btn-security/);
@@ -805,12 +864,12 @@ test("self-serve D1 2FA enrollment encrypts secrets, gates /admin, and respects 
 			new Request("https://example.test/api/admin/2fa/disable", {
 				method: "POST",
 				headers: { cookie: `${adminCookie}; ${twoFaCookie}`, origin: "https://example.test", "content-type": "application/json" },
-				body: JSON.stringify({ code: validCode }),
+				body: JSON.stringify({ code: regenCode }),
 			}),
-			authEnv, admins, db, now,
+			authEnv, admins, db, regenTime,
 		)).status, 401);
 
-		const nextTime = now + 30_000;
+		const nextTime = regenTime + 30_000;
 		const nextCode = await totpAtStep(key, Math.floor(nextTime / 1000 / 30));
 		const disRes = await handleAdminApi(
 			new Request("https://example.test/api/admin/2fa/disable", {
@@ -821,9 +880,10 @@ test("self-serve D1 2FA enrollment encrypts secrets, gates /admin, and respects 
 			authEnv, admins, db, nextTime,
 		);
 		assert.equal(disRes.status, 200);
-		const rowDis = raw.prepare("SELECT totp_enabled, totp_sealed FROM admin_2fa_guard WHERE sub = ?").get(adminSession.sub) as Record<string, unknown>;
+		const rowDis = raw.prepare("SELECT totp_enabled, totp_sealed, totp_recovery_hashes FROM admin_2fa_guard WHERE sub = ?").get(adminSession.sub) as Record<string, unknown>;
 		assert.equal(rowDis.totp_enabled, 0);
 		assert.equal(rowDis.totp_sealed, null);
+		assert.equal(rowDis.totp_recovery_hashes, null);
 	} finally {
 		raw.close();
 	}

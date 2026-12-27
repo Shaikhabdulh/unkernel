@@ -260,17 +260,29 @@ export interface Admin2faGuardState {
 	totpSealed: string | null;
 	totpPendingSealed: string | null;
 	totpUpdatedAt: number | null;
+	totpRecoveryHashes: string[];
+}
+
+function parseRecoveryHashes(raw: unknown): string[] {
+	if (typeof raw !== "string" || !raw) return [];
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return [];
+		return parsed.filter((x): x is string => typeof x === "string" && /^[0-9a-f]{64}$/.test(x));
+	} catch {
+		return [];
+	}
 }
 
 export async function getAdmin2faGuard(db: D1DatabaseLike, sub: string): Promise<Admin2faGuardState> {
 	const row = await db.prepare(
-		`SELECT fails, locked_until, last_step, totp_enabled, totp_sealed, totp_pending_sealed, totp_updated_at
+		`SELECT fails, locked_until, last_step, totp_enabled, totp_sealed, totp_pending_sealed, totp_updated_at, totp_recovery_hashes
 		FROM admin_2fa_guard WHERE sub = ?`,
 	).bind(sub).first<Record<string, unknown>>();
 	if (!row) {
 		return {
 			fails: 0, lockedUntil: 0, lastStep: -1,
-			totpEnabled: false, totpSealed: null, totpPendingSealed: null, totpUpdatedAt: null,
+			totpEnabled: false, totpSealed: null, totpPendingSealed: null, totpUpdatedAt: null, totpRecoveryHashes: [],
 		};
 	}
 	return {
@@ -281,6 +293,7 @@ export async function getAdmin2faGuard(db: D1DatabaseLike, sub: string): Promise
 		totpSealed: typeof row.totp_sealed === "string" && row.totp_sealed ? row.totp_sealed : null,
 		totpPendingSealed: typeof row.totp_pending_sealed === "string" && row.totp_pending_sealed ? row.totp_pending_sealed : null,
 		totpUpdatedAt: row.totp_updated_at === null || row.totp_updated_at === undefined ? null : Number(row.totp_updated_at),
+		totpRecoveryHashes: parseRecoveryHashes(row.totp_recovery_hashes),
 	};
 }
 
@@ -292,10 +305,17 @@ export async function setAdmin2faPending(db: D1DatabaseLike, sub: string, pendin
 	).bind(sub, pendingSealed).run();
 }
 
-export async function enableAdmin2fa(db: D1DatabaseLike, sub: string, sealed: string, step: number, now: number = Date.now()): Promise<void> {
+export async function enableAdmin2fa(
+	db: D1DatabaseLike,
+	sub: string,
+	sealed: string,
+	step: number,
+	recoveryHashes: string[],
+	now: number = Date.now(),
+): Promise<void> {
 	await db.prepare(
-		`INSERT INTO admin_2fa_guard (sub, fails, locked_until, last_step, totp_enabled, totp_sealed, totp_pending_sealed, totp_updated_at)
-		VALUES (?, 0, 0, ?, 1, ?, NULL, ?)
+		`INSERT INTO admin_2fa_guard (sub, fails, locked_until, last_step, totp_enabled, totp_sealed, totp_pending_sealed, totp_updated_at, totp_recovery_hashes)
+		VALUES (?, 0, 0, ?, 1, ?, NULL, ?, ?)
 		ON CONFLICT(sub) DO UPDATE SET
 			fails = 0,
 			locked_until = 0,
@@ -303,14 +323,38 @@ export async function enableAdmin2fa(db: D1DatabaseLike, sub: string, sealed: st
 			totp_enabled = 1,
 			totp_sealed = excluded.totp_sealed,
 			totp_pending_sealed = NULL,
-			totp_updated_at = excluded.totp_updated_at`,
-	).bind(sub, step, sealed, now).run();
+			totp_updated_at = excluded.totp_updated_at,
+			totp_recovery_hashes = excluded.totp_recovery_hashes`,
+	).bind(sub, step, sealed, now, JSON.stringify(recoveryHashes)).run();
+}
+
+export async function setAdmin2faRecoveryHashes(
+	db: D1DatabaseLike,
+	sub: string,
+	recoveryHashes: string[],
+	resetFails = false,
+	step?: number,
+): Promise<void> {
+	const jsonHashes = JSON.stringify(recoveryHashes);
+	if (resetFails && step !== undefined) {
+		await db.prepare(
+			`UPDATE admin_2fa_guard SET totp_recovery_hashes = ?, fails = 0, locked_until = 0, last_step = MAX(last_step, ?) WHERE sub = ?`,
+		).bind(jsonHashes, step, sub).run();
+	} else if (resetFails) {
+		await db.prepare(
+			`UPDATE admin_2fa_guard SET totp_recovery_hashes = ?, fails = 0, locked_until = 0 WHERE sub = ?`,
+		).bind(jsonHashes, sub).run();
+	} else {
+		await db.prepare(
+			`UPDATE admin_2fa_guard SET totp_recovery_hashes = ? WHERE sub = ?`,
+		).bind(jsonHashes, sub).run();
+	}
 }
 
 export async function disableAdmin2fa(db: D1DatabaseLike, sub: string, now: number = Date.now()): Promise<void> {
 	await db.prepare(
 		`UPDATE admin_2fa_guard
-		SET totp_enabled = 0, totp_sealed = NULL, totp_pending_sealed = NULL, fails = 0, locked_until = 0, totp_updated_at = ?
+		SET totp_enabled = 0, totp_sealed = NULL, totp_pending_sealed = NULL, totp_recovery_hashes = NULL, fails = 0, locked_until = 0, totp_updated_at = ?
 		WHERE sub = ?`,
 	).bind(now, sub).run();
 }

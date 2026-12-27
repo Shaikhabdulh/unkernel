@@ -4,9 +4,12 @@
 // Crypto API so it runs identically on Cloudflare Workers and Node 24.
 
 const BASE32_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const RECOVERY_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars, no 0/O/1/I
+export const RECOVERY_CODE_COUNT = 8;
 const TOTP_STEP_S = 30;
 const TOTP_DIGITS = 6;
 const MIN_SECRET_BYTES = 10;
+const enc = new TextEncoder();
 
 export interface AdminTotpConfig {
 	/** True when ADMIN_TOTP_SECRET env var is present (even if malformed, fail closed). */
@@ -15,6 +18,8 @@ export interface AdminTotpConfig {
 	key: Uint8Array | null;
 	/** Where the active secret originates. */
 	source?: "env" | "db" | "none";
+	/** Remaining single-use D1 recovery keys (when source === "db"). */
+	recoveryRemaining?: number;
 }
 
 /** Encode raw bytes into RFC 4648 Base32 (no padding). */
@@ -127,4 +132,60 @@ export async function verifyTotpCode(
 	}
 	if (matchedStep < 0 || matchedStep <= lastAcceptedStep) return { ok: false };
 	return { ok: true, step: matchedStep };
+}
+
+/** Generate N single-use recovery keys formatted as XXXX-XXXX (40 bits each). */
+export function generateRecoveryCodes(count: number = RECOVERY_CODE_COUNT): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	while (out.length < count) {
+		const b = new Uint8Array(8);
+		crypto.getRandomValues(b);
+		let raw = "";
+		for (let i = 0; i < 8; i++) raw += RECOVERY_ALPHA[b[i]! & 31];
+		if (seen.has(raw)) continue;
+		seen.add(raw);
+		out.push(`${raw.slice(0, 4)}-${raw.slice(4)}`);
+	}
+	return out;
+}
+
+/** Normalize user-entered recovery code (uppercase, strips spaces/hyphens). */
+export function normalizeRecoveryCode(raw: string): string | null {
+	const clean = raw.toUpperCase().replace(/[\s-]+/g, "");
+	return /^[A-HJ-NP-Z2-9]{8}$/.test(clean) ? clean : null;
+}
+
+/** HMAC-SHA256 hash of a normalized recovery code bound to admin sub + Worker secret. */
+export async function hashRecoveryCode(normalizedCode: string, sub: string, secret: Uint8Array): Promise<string> {
+	const key = await crypto.subtle.importKey(
+		"raw",
+		secret as Uint8Array<ArrayBuffer>,
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign"],
+	);
+	const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(`recovery:${sub}:${normalizedCode}`)));
+	let hex = "";
+	for (let i = 0; i < sig.length; i++) hex += sig[i]!.toString(16).padStart(2, "0");
+	return hex;
+}
+
+/** Verify and remove one matching hash using constant-time comparison. */
+export async function consumeRecoveryHash(
+	hashes: string[],
+	rawCode: string,
+	sub: string,
+	secret: Uint8Array,
+): Promise<{ ok: true; remainingHashes: string[] } | { ok: false }> {
+	const norm = normalizeRecoveryCode(rawCode);
+	if (!norm || hashes.length === 0) return { ok: false };
+	const candidate = await hashRecoveryCode(norm, sub, secret);
+	let matchIdx = -1;
+	for (let i = 0; i < hashes.length; i++) {
+		if (timingSafeEqualStr(candidate, hashes[i]!) && matchIdx < 0) matchIdx = i;
+	}
+	if (matchIdx < 0) return { ok: false };
+	const remainingHashes = hashes.filter((_, i) => i !== matchIdx);
+	return { ok: true, remainingHashes };
 }

@@ -111,6 +111,9 @@ input:focus,select:focus{outline:none;border-color:var(--accent)}
 .qr-box svg{width:200px;height:200px;display:block}
 .secret-row{display:flex;align-items:center;gap:8px;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:7px 10px;margin:8px 0 12px}
 .secret-row code{flex:1;font:600 12.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;letter-spacing:.06em;color:var(--fg)}
+.rec-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}
+.rec-code{padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);font:600 13px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;text-align:center;letter-spacing:.08em}
+.link-btn{background:none;border:none;color:var(--accent);font:inherit;font-size:12px;cursor:pointer;padding:0;text-decoration:underline}
 .modal-bg{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:16px;background:color-mix(in srgb,var(--bg) 72%,transparent);backdrop-filter:blur(4px)}
 .modal-bg.hidden{display:none}
 .modal{width:100%;max-width:420px;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:0 24px 60px rgba(0,0,0,.45)}
@@ -152,37 +155,73 @@ function gateHtml(title: string, message: string, actionsHtml: string): string {
 </main></div></body></html>`;
 }
 
-function twoFaGateHtml(adminEmail: string, nonce: string): string {
+function twoFaGateHtml(adminEmail: string, nonce: string, allowRecovery: boolean): string {
+	const recoveryToggle = allowRecovery
+		? `<div style="margin-top:10px;text-align:center"><button id="toggle-mode" type="button" class="link-btn">Lost your phone? Use a recovery key</button></div>`
+		: "";
 	return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>2FA verification · unkernel Admin</title><style>${BASE_CSS}</style></head>
 <body><div class="gate"><main class="card">
 <div class="row" style="justify-content:space-between;margin-bottom:12px"><div class="brand"><span class="logo">uk</span><h1>unkernel Admin</h1></div><span class="badge badge-ok">2FA required</span></div>
-<p class="muted" style="margin:0 0 6px">Enter the 6-digit code from your authenticator app to unlock the admin dashboard.</p>
+<p id="gate-desc" class="muted" style="margin:0 0 6px">Enter the 6-digit code from your authenticator app to unlock the admin dashboard.</p>
 <p class="faint mono" style="margin:0 0 16px">${esc(adminEmail)}</p>
 <div id="err" class="banner banner-err hidden" role="alert"></div>
 <input id="totp-code" class="otp-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="6-digit authenticator code" autofocus>
+<input id="rec-code" class="otp-input hidden" type="text" autocomplete="off" maxlength="9" placeholder="XXXX-XXXX" aria-label="One-time recovery key" style="font-size:20px;letter-spacing:.18em;text-transform:uppercase">
 <div class="row" style="justify-content:space-between;margin-top:14px">
 	<a class="btn" href="/">Back to unkernel</a>
 	<button id="totp-submit" type="button" class="btn btn-primary">Verify &amp; Unlock</button>
 </div>
+${recoveryToggle}
 <p class="faint" style="margin:14px 0 0">Stays unlocked for 12 hours on this browser (HttpOnly, SameSite=Strict cookie). Locks for 15 min after 5 wrong codes.</p>
 </main></div>
 <script nonce="${nonce}">
 (function () {
 	var input = document.getElementById("totp-code");
+	var recInput = document.getElementById("rec-code");
+	var desc = document.getElementById("gate-desc");
+	var toggle = document.getElementById("toggle-mode");
 	var btn = document.getElementById("totp-submit");
 	var err = document.getElementById("err");
+	var useRecovery = false;
 	var busy = false;
 	function showErr(msg) {
 		if (!msg) { err.className = "banner banner-err hidden"; err.textContent = ""; return; }
 		err.className = "banner banner-err";
 		err.textContent = msg;
 	}
+	if (toggle) {
+		toggle.addEventListener("click", function () {
+			useRecovery = !useRecovery;
+			showErr("");
+			if (useRecovery) {
+				input.className = "otp-input hidden";
+				recInput.className = "otp-input";
+				desc.textContent = "Enter one of your single-use recovery keys (XXXX-XXXX). It will be burned after use.";
+				toggle.textContent = "Use 6-digit authenticator code instead";
+				recInput.focus();
+			} else {
+				recInput.className = "otp-input hidden";
+				input.className = "otp-input";
+				desc.textContent = "Enter the 6-digit code from your authenticator app to unlock the admin dashboard.";
+				toggle.textContent = "Lost your phone? Use a recovery key";
+				input.focus();
+			}
+		});
+	}
 	async function submit() {
 		if (busy) return;
-		var code = input.value.replace(/\\D+/g, "").slice(0, 6);
-		if (code.length !== 6) { showErr("Enter all 6 digits."); input.focus(); return; }
+		var payload;
+		if (useRecovery) {
+			var rk = recInput.value.toUpperCase().replace(/[^A-Z0-9-]/g, "");
+			if (rk.replace(/-/g, "").length !== 8) { showErr("Enter an 8-character recovery key (XXXX-XXXX)."); recInput.focus(); return; }
+			payload = { recoveryCode: rk };
+		} else {
+			var code = input.value.replace(/\\D+/g, "").slice(0, 6);
+			if (code.length !== 6) { showErr("Enter all 6 digits."); input.focus(); return; }
+			payload = { code: code };
+		}
 		busy = true; btn.disabled = true; showErr("");
 		try {
 			var res = await fetch("/api/admin/2fa/verify", {
@@ -190,12 +229,12 @@ function twoFaGateHtml(adminEmail: string, nonce: string): string {
 				credentials: "same-origin",
 				cache: "no-store",
 				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ code: code }),
+				body: JSON.stringify(payload),
 			});
 			var body = await res.json().catch(function () { return {}; });
 			if (!res.ok) {
 				showErr(body.error || ("Verification failed (" + res.status + ")"));
-				input.select();
+				(useRecovery ? recInput : input).select();
 				return;
 			}
 			location.reload();
@@ -212,6 +251,7 @@ function twoFaGateHtml(adminEmail: string, nonce: string): string {
 		if (clean.length === 6) submit();
 	});
 	input.addEventListener("keydown", function (ev) { if (ev.key === "Enter") submit(); });
+	recInput.addEventListener("keydown", function (ev) { if (ev.key === "Enter") submit(); });
 })();
 </script>
 </body></html>`;
@@ -235,15 +275,16 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean,
 		: "";
 	const securityBody = twoFaSource === "env"
 		? `<p class="muted" style="margin:8px 0 14px;font-size:12.5px">2FA is managed via Cloudflare Worker secret (<code>ADMIN_TOTP_SECRET</code>). Update or remove it in your Cloudflare Worker settings.</p>`
-		: `<p class="muted" style="margin:8px 0 12px;font-size:12.5px">2FA secret is stored encrypted (AES-256-GCM) in D1. You can rotate to a new QR code or disable 2FA below.</p>
+		: `<p class="muted" style="margin:8px 0 10px;font-size:12.5px">2FA secret is stored encrypted (AES-256-GCM) in D1. Recovery keys remaining: <strong id="sec-rec-count">-</strong>.</p>
 		<div class="row" style="margin-bottom:14px">
 			<button id="btn-rotate-2fa" type="button" class="btn btn-primary">Rotate QR code</button>
 		</div>
 		<div style="border-top:1px solid var(--line);padding-top:12px">
-			<div class="faint" style="margin-bottom:6px">Enter a current 6-digit code to disable 2FA:</div>
+			<div class="faint" style="margin-bottom:6px">Enter a current 6-digit code to regenerate recovery keys or disable 2FA:</div>
 			<div id="sec-err" class="banner banner-err hidden" role="alert"></div>
 			<div class="row">
-				<input id="disable-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" style="width:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.18em;text-align:center">
+				<input id="sec-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" style="width:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.18em;text-align:center">
+				<button id="btn-regen-recovery" type="button" class="btn">New recovery keys</button>
 				<button id="btn-disable-2fa" type="button" class="btn btn-danger">Disable 2FA</button>
 			</div>
 		</div>`;
@@ -440,6 +481,21 @@ ${twoFaNotice}
 		<div class="row" style="justify-content:space-between;margin-top:14px">
 			<button id="qr-cancel" type="button" class="btn">Cancel</button>
 			<button id="qr-enable" type="button" class="btn btn-primary">Verify &amp; Enable 2FA</button>
+		</div>
+	</div>
+</div>
+
+<div id="rec-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="rec-modal-title">
+	<div class="modal">
+		<h2 id="rec-modal-title" style="font-size:15px">Save your one-time recovery keys</h2>
+		<p class="muted" style="margin:6px 0 0;font-size:12.5px">Each key works <strong>once</strong> if you lose your authenticator phone. They are hashed with HMAC-SHA256 and will <strong>never be shown again</strong>.</p>
+		<div id="rec-grid" class="rec-grid"></div>
+		<div class="row" style="justify-content:space-between;margin-top:14px">
+			<div class="row">
+				<button id="rec-copy" type="button" class="btn">Copy all</button>
+				<button id="rec-download" type="button" class="btn">Download .txt</button>
+			</div>
+			<button id="rec-done" type="button" class="btn btn-primary">I saved these keys</button>
 		</div>
 	</div>
 </div>
@@ -660,6 +716,10 @@ ${twoFaNotice}
 		document.getElementById("k-ev-sub").textContent = (t.signOuts24h ?? 0) + " sign-outs · " + (t.refreshes24h ?? 0) + " refreshes";
 
 		var dbEl = document.getElementById("k-db");
+		if (ov.twoFactor && typeof ov.twoFactor.recoveryRemaining === "number") {
+			var rEl = document.getElementById("sec-rec-count");
+			if (rEl) rEl.textContent = ov.twoFactor.recoveryRemaining + " of 8";
+		}
 		if (ov.dbBound) {
 			dbEl.textContent = "Healthy";
 			dbEl.style.color = "var(--ok)";
@@ -932,6 +992,46 @@ ${twoFaNotice}
 		}
 	}
 
+	var recModal = document.getElementById("rec-modal");
+	var recGrid = document.getElementById("rec-grid");
+	var recCopy = document.getElementById("rec-copy");
+	var recDownload = document.getElementById("rec-download");
+	var recDone = document.getElementById("rec-done");
+	var shownRecoveryCodes = [];
+
+	function showRecoveryModal(codes) {
+		shownRecoveryCodes = codes || [];
+		clear(recGrid);
+		shownRecoveryCodes.forEach(function (c) {
+			recGrid.appendChild(el("div", { class: "rec-code" }, c));
+		});
+		if (qrModal) qrModal.className = "modal-bg hidden";
+		if (secModal) secModal.className = "modal-bg hidden";
+		recModal.className = "modal-bg";
+	}
+	if (recCopy) {
+		recCopy.addEventListener("click", function () {
+			if (!shownRecoveryCodes.length || !navigator.clipboard) return;
+			navigator.clipboard.writeText(shownRecoveryCodes.join("\\n")).then(function () {
+				recCopy.textContent = "Copied";
+				setTimeout(function () { recCopy.textContent = "Copy all"; }, 1500);
+			}, function () {});
+		});
+	}
+	if (recDownload) {
+		recDownload.addEventListener("click", function () {
+			if (!shownRecoveryCodes.length) return;
+			var text = "unkernel Admin 2FA Recovery Keys\\nEach key works once. Store safely.\\n\\n" + shownRecoveryCodes.join("\\n") + "\\n";
+			var blob = new Blob([text], { type: "text/plain" });
+			var a = document.createElement("a");
+			a.href = URL.createObjectURL(blob);
+			a.download = "unkernel-admin-recovery-keys.txt";
+			a.click();
+			setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+		});
+	}
+	if (recDone) recDone.addEventListener("click", function () { location.reload(); });
+
 	async function submitEnable2fa() {
 		if (enableBusy) return;
 		var code = qrCode.value.replace(/\\D+/g, "").slice(0, 6);
@@ -947,7 +1047,8 @@ ${twoFaNotice}
 			});
 			var body = await res.json().catch(function () { return {}; });
 			if (!res.ok) { setQrErr(body.error || ("Enable failed (" + res.status + ")")); qrCode.select(); return; }
-			location.reload();
+			if (body.recoveryCodes && body.recoveryCodes.length) showRecoveryModal(body.recoveryCodes);
+			else location.reload();
 		} catch (e) {
 			setQrErr(e.message || String(e));
 		} finally {
@@ -984,17 +1085,42 @@ ${twoFaNotice}
 	var secBtn = document.getElementById("btn-security");
 	var secClose = document.getElementById("sec-close");
 	var rotateBtn = document.getElementById("btn-rotate-2fa");
+	var regenBtn = document.getElementById("btn-regen-recovery");
 	var disableBtn = document.getElementById("btn-disable-2fa");
-	var disableCode = document.getElementById("disable-code");
+	var secCode = document.getElementById("sec-code");
 	var secErr = document.getElementById("sec-err");
 	if (secBtn && secModal) secBtn.addEventListener("click", function () { if (secErr) secErr.className = "banner banner-err hidden"; secModal.className = "modal-bg"; });
 	if (secClose && secModal) secClose.addEventListener("click", function () { secModal.className = "modal-bg hidden"; });
 	if (secModal) secModal.addEventListener("click", function (ev) { if (ev.target === secModal) secModal.className = "modal-bg hidden"; });
 	if (rotateBtn && secModal) rotateBtn.addEventListener("click", function () { secModal.className = "modal-bg hidden"; openQrSetup(); });
-	if (disableBtn && disableCode && secErr) {
+	if (regenBtn && secCode && secErr) {
+		regenBtn.addEventListener("click", async function () {
+			var code = secCode.value.replace(/\\D+/g, "").slice(0, 6);
+			if (code.length !== 6) { secErr.className = "banner banner-err"; secErr.textContent = "Enter a current 6-digit code."; secCode.focus(); return; }
+			regenBtn.disabled = true;
+			try {
+				var res = await fetch("/api/admin/2fa/recovery/regenerate", {
+					method: "POST",
+					credentials: "same-origin",
+					cache: "no-store",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ code: code }),
+				});
+				var body = await res.json().catch(function () { return {}; });
+				if (!res.ok) { secErr.className = "banner banner-err"; secErr.textContent = body.error || ("Regenerate failed (" + res.status + ")"); return; }
+				secCode.value = "";
+				showRecoveryModal(body.recoveryCodes || []);
+			} catch (e) {
+				secErr.className = "banner banner-err"; secErr.textContent = e.message || String(e);
+			} finally {
+				regenBtn.disabled = false;
+			}
+		});
+	}
+	if (disableBtn && secCode && secErr) {
 		disableBtn.addEventListener("click", async function () {
-			var code = disableCode.value.replace(/\\D+/g, "").slice(0, 6);
-			if (code.length !== 6) { secErr.className = "banner banner-err"; secErr.textContent = "Enter a current 6-digit code."; disableCode.focus(); return; }
+			var code = secCode.value.replace(/\\D+/g, "").slice(0, 6);
+			if (code.length !== 6) { secErr.className = "banner banner-err"; secErr.textContent = "Enter a current 6-digit code."; secCode.focus(); return; }
 			disableBtn.disabled = true;
 			try {
 				var res = await fetch("/api/admin/2fa/disable", {
@@ -1142,7 +1268,7 @@ export async function handleAdminPage(
 			);
 		}
 		if (!(await isAdmin2faVerified(req, env, session, now))) {
-			return htmlResponse(twoFaGateHtml(session.email, nonce), 200, nonce);
+			return htmlResponse(twoFaGateHtml(session.email, nonce, totp.source === "db"), 200, nonce);
 		}
 	}
 	return htmlResponse(dashboardHtml(session.email, nonce, totp.configured, totp.source ?? "none"), 200, nonce);

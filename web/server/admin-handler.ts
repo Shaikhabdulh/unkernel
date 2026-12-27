@@ -8,7 +8,7 @@ import {
 	clearAccessEvents, disableAdmin2fa, enableAdmin2fa, getAdmin2faGuard, isAdminSession,
 	isValidAccessEvent, LIVE_WINDOW_MS, parseUserSort, queryAdminEvents, queryAdminOverview,
 	queryAdminUsers, recordAdmin2faFailure, recordAdmin2faSuccess, setAdmin2faPending,
-	type AccessEventType, type D1DatabaseLike,
+	setAdmin2faRecoveryHashes, type AccessEventType, type D1DatabaseLike,
 } from "./access-db.ts";
 import {
 	formatSetCookie, parseCookies, sealCookie, unsealCookie, type AuthEnv, type AuthSession,
@@ -16,7 +16,9 @@ import {
 import { emitObsLog, reqCountry } from "./obs-log.ts";
 import { encodeQr } from "./qr.ts";
 import {
-	buildOtpAuthUri, decodeBase32, generateTotpSecret, verifyTotpCode, type AdminTotpConfig,
+	buildOtpAuthUri, consumeRecoveryHash, decodeBase32, generateRecoveryCodes,
+	generateTotpSecret, hashRecoveryCode, normalizeRecoveryCode, verifyTotpCode,
+	type AdminTotpConfig,
 } from "./totp.ts";
 
 const AUTH_COOKIE = "kw_auth";
@@ -96,8 +98,32 @@ export async function resolveAdminTotp(
 	if (!guard.totpSealed) return { configured: true, key: null, source: "db" };
 	const payload = await unsealCookie<SealedTotpPayload>(guard.totpSealed, cookieSecret);
 	const key = payload?.b32 ? decodeBase32(payload.b32) : null;
-	if (!key || key.byteLength < 10) return { configured: true, key: null, source: "db" };
-	return { configured: true, key, source: "db" };
+	if (!key || key.byteLength < 10) return { configured: true, key: null, source: "db", recoveryRemaining: guard.totpRecoveryHashes.length };
+	return { configured: true, key, source: "db", recoveryRemaining: guard.totpRecoveryHashes.length };
+}
+
+async function createHashedRecoverySet(sub: string, secret: Uint8Array): Promise<{ recoveryCodes: string[]; hashes: string[] }> {
+	const recoveryCodes = generateRecoveryCodes();
+	const hashes: string[] = [];
+	for (const code of recoveryCodes) {
+		const norm = normalizeRecoveryCode(code)!;
+		hashes.push(await hashRecoveryCode(norm, sub, secret));
+	}
+	return { recoveryCodes, hashes };
+}
+
+async function readVerifyBody(req: Request): Promise<{ code: string; recoveryCode: string } | null> {
+	const raw = await req.text().catch(() => "");
+	if (!raw || raw.length > 256) return null;
+	try {
+		const parsed = JSON.parse(raw) as { code?: unknown; recoveryCode?: unknown };
+		return {
+			code: typeof parsed.code === "string" ? parsed.code.replace(/\s+/g, "") : "",
+			recoveryCode: typeof parsed.recoveryCode === "string" ? parsed.recoveryCode.trim() : "",
+		};
+	} catch {
+		return null;
+	}
 }
 
 async function readCodeBody(req: Request): Promise<string | null> {
@@ -138,6 +164,7 @@ export async function handleAdminApi(
 	const isPostAction =
 		route === "/2fa/verify" || route === "/2fa/lock"
 		|| route === "/2fa/setup" || route === "/2fa/enable" || route === "/2fa/disable"
+		|| route === "/2fa/recovery/regenerate"
 		|| route === "/events/clear";
 
 	if (isPostAction) {
@@ -240,14 +267,46 @@ export async function handleAdminApi(
 				return json({ error: "Invalid code. Check your phone's clock and try again." }, 401);
 			}
 			matchedStep = check.step;
-			await enableAdmin2fa(db, session.sub, guard.totpPendingSealed, matchedStep, now);
+			const { recoveryCodes, hashes } = await createHashedRecoverySet(session.sub, env.cookieSecret);
+			await enableAdmin2fa(db, session.sub, guard.totpPendingSealed, matchedStep, hashes, now);
+			const { cookie, exp } = await make2faCookie(session, env, secure, now);
+			emitObsLog("info", "admin.2fa.enabled", { route: url.pathname, method: "POST", status: 200, country: reqCountry(req) });
+			return json({ ok: true, expiresAt: exp, recoveryCodes }, 200, {}, [cookie]);
 		} catch (e) {
 			emitObsLog("error", "admin.error", { route: url.pathname, method: "POST", status: 500, country: reqCountry(req), reason: (e as Error)?.message ?? "2fa_enable_failed" });
 			return json({ error: "Failed to enable 2FA" }, 500);
 		}
-		const { cookie, exp } = await make2faCookie(session, env, secure, now);
-		emitObsLog("info", "admin.2fa.enabled", { route: url.pathname, method: "POST", status: 200, country: reqCountry(req) });
-		return json({ ok: true, expiresAt: exp }, 200, {}, [cookie]);
+	}
+
+	if (route === "/2fa/recovery/regenerate") {
+		if (totp.source === "env") return json({ error: "2FA is managed by Worker secret; recovery keys apply to D1 enrollment" }, 409);
+		if (!db) return json({ error: "D1 database binding (DB) is not configured" }, 503);
+		if (!totp.configured || !totp.key) return json({ error: "2FA is not enabled" }, 400);
+		if (!(await isAdmin2faVerified(req, env, session, now))) {
+			return json({ error: "2FA verification required", code: "2fa_required" }, 403);
+		}
+		const code = await readCodeBody(req);
+		if (code === null || !/^\d{6}$/.test(code)) return json({ error: "Enter a current 6-digit code to regenerate keys" }, 400);
+		try {
+			const guard = await getAdmin2faGuard(db, session.sub);
+			if (guard.lockedUntil > now) {
+				const retryAfterSec = Math.max(1, Math.ceil((guard.lockedUntil - now) / 1000));
+				return json({ error: `Too many failed codes. Try again in ${Math.ceil(retryAfterSec / 60)} min.`, retryAfterSec }, 429, { "retry-after": String(retryAfterSec) });
+			}
+			const check = await verifyTotpCode(totp.key, code, now, guard.lastStep);
+			if (!check.ok) {
+				await recordAdmin2faFailure(db, session.sub, now);
+				emitObsLog("warn", "admin.2fa.denied", { route: url.pathname, method: "POST", status: 401, country: reqCountry(req), reason: "invalid_regen_code" });
+				return json({ error: "Invalid or already used code" }, 401);
+			}
+			const { recoveryCodes, hashes } = await createHashedRecoverySet(session.sub, env.cookieSecret);
+			await setAdmin2faRecoveryHashes(db, session.sub, hashes, true, check.step);
+			emitObsLog("warn", "admin.2fa.recovery_regenerated", { route: url.pathname, method: "POST", status: 200, country: reqCountry(req) });
+			return json({ ok: true, recoveryCodes });
+		} catch (e) {
+			emitObsLog("error", "admin.error", { route: url.pathname, method: "POST", status: 500, country: reqCountry(req), reason: (e as Error)?.message ?? "recovery_regen_failed" });
+			return json({ error: "Failed to regenerate recovery keys" }, 500);
+		}
 	}
 
 	if (route === "/2fa/disable") {
@@ -284,16 +343,42 @@ export async function handleAdminApi(
 	if (route === "/2fa/verify") {
 		if (!totp.configured) return json({ error: "2FA is not enabled" }, 400);
 		if (!totp.key) return json({ error: "2FA configuration is invalid" }, 503);
-		const code = await readCodeBody(req);
-		if (code === null || !/^\d{6}$/.test(code)) return json({ error: "Enter a 6-digit authenticator code" }, 400);
+		const body = await readVerifyBody(req);
+		if (!body) return json({ error: "Invalid request" }, 400);
+		const useRecovery = Boolean(body.recoveryCode && !body.code);
+		if (useRecovery) {
+			if (!db || totp.source !== "db") return json({ error: "Recovery keys are not available for env-managed 2FA" }, 400);
+			if (!normalizeRecoveryCode(body.recoveryCode)) return json({ error: "Enter a valid recovery key (XXXX-XXXX)" }, 400);
+		} else if (!/^\d{6}$/.test(body.code)) {
+			return json({ error: "Enter a 6-digit authenticator code" }, 400);
+		}
 		try {
-			const guard = db ? await getAdmin2faGuard(db, session.sub) : { fails: 0, lockedUntil: 0, lastStep: -1 };
+			const guard = db ? await getAdmin2faGuard(db, session.sub) : { fails: 0, lockedUntil: 0, lastStep: -1, totpRecoveryHashes: [] as string[] };
 			if (guard.lockedUntil > now) {
 				const retryAfterSec = Math.max(1, Math.ceil((guard.lockedUntil - now) / 1000));
 				emitObsLog("warn", "admin.2fa.locked", { route: url.pathname, method: "POST", status: 429, country: reqCountry(req), reason: "locked_out" });
 				return json({ error: `Too many failed codes. Try again in ${Math.ceil(retryAfterSec / 60)} min.`, retryAfterSec }, 429, { "retry-after": String(retryAfterSec) });
 			}
-			const check = await verifyTotpCode(totp.key, code, now, guard.lastStep);
+			if (useRecovery && db) {
+				const rec = await consumeRecoveryHash(guard.totpRecoveryHashes, body.recoveryCode, session.sub, env.cookieSecret);
+				if (!rec.ok) {
+					const after = await recordAdmin2faFailure(db, session.sub, now);
+					const locked = after.lockedUntil > now;
+					emitObsLog("warn", locked ? "admin.2fa.locked" : "admin.2fa.denied", {
+						route: url.pathname, method: "POST", status: locked ? 429 : 401, country: reqCountry(req), reason: locked ? "max_attempts" : "invalid_recovery_code",
+					});
+					if (locked) {
+						const retryAfterSec = Math.max(1, Math.ceil((after.lockedUntil - now) / 1000));
+						return json({ error: `Too many failed codes. Locked for ${Math.ceil(retryAfterSec / 60)} min.`, retryAfterSec }, 429, { "retry-after": String(retryAfterSec) });
+					}
+					return json({ error: "Invalid or already used recovery key" }, 401);
+				}
+				await setAdmin2faRecoveryHashes(db, session.sub, rec.remainingHashes, true);
+				const { cookie, exp } = await make2faCookie(session, env, secure, now);
+				emitObsLog("warn", "admin.2fa.recovery_used", { route: url.pathname, method: "POST", status: 200, country: reqCountry(req), reason: `remaining=${rec.remainingHashes.length}` });
+				return json({ ok: true, expiresAt: exp, usedRecovery: true, remaining: rec.remainingHashes.length }, 200, {}, [cookie]);
+			}
+			const check = await verifyTotpCode(totp.key, body.code, now, guard.lastStep);
 			if (!check.ok) {
 				const after = db ? await recordAdmin2faFailure(db, session.sub, now) : { fails: 1, lockedUntil: 0, lastStep: -1 };
 				const locked = after.lockedUntil > now;
@@ -363,7 +448,7 @@ export async function handleAdminApi(
 				return json({
 					dbBound: false,
 					now,
-					twoFactor: { enabled: totp.configured, verified: twoFaVerified, source: totp.source ?? "none" },
+					twoFactor: { enabled: totp.configured, verified: twoFaVerified, source: totp.source ?? "none", recoveryRemaining: totp.recoveryRemaining ?? 0 },
 					totals: { users: 0, active24h: 0, active7d: 0, active30d: 0, signIns24h: 0, refreshes24h: 0, signOuts24h: 0 },
 					live: { total: 0, signedIn: 0, guests: 0, tabs: 0, windowMs: LIVE_WINDOW_MS },
 					hourly: [],
@@ -371,7 +456,7 @@ export async function handleAdminApi(
 				});
 			}
 			const ov = await queryAdminOverview(db, now);
-			return json({ ...ov, twoFactor: { enabled: totp.configured, verified: twoFaVerified, source: totp.source ?? "none" } });
+			return json({ ...ov, twoFactor: { enabled: totp.configured, verified: twoFaVerified, source: totp.source ?? "none", recoveryRemaining: totp.recoveryRemaining ?? 0 } });
 		}
 
 		if (route === "/users") {
