@@ -1,3 +1,8 @@
+---
+icon: ph:cloud-duotone
+title: Hosting & Admin
+---
+
 # Multi-user Hosting, Google Drive Backups & Admin Panel
 
 This fork (`Shaikhabdulh/unkernel`) extends upstream unkernel with optional Google sign-in, isolated multi-user browser profiles, backup-only Google Drive sync, same-origin Debian/release proxies, live presence, structured security logging, and a 2FA-protected `/admin` dashboard running on **Cloudflare Workers with Static Assets + D1**.

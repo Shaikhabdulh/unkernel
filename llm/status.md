@@ -16,7 +16,7 @@ Updated: 2026-12-27
   - **8 single-use HMAC-SHA256 recovery keys** (`XXXX-XXXX`, Copy all / Download `.txt`, burn-on-use, regenerate with fresh TOTP code, lost-phone toggle on 2FA gate).
   - **Clear logs** (`POST /api/admin/events/clear`) hidden unless 2FA is active and blocked server-side unless 2FA is enabled and verified; requires confirmation modal (`{ "confirm": "CLEAR" }`).
 - **Production security-only observability logs** (`web/server/obs-log.ts` + `web/wrangler.jsonc`).
-- **Verification baseline:** `node --test` passing across all web suites (`admin-access` + `obs-log` 14/14 including ISO/IEC 18004 QR Reed-Solomon zero-syndrome proof and recovery burn-on-use), `web` `tsc -p .` 0 errors, `gitleaks --staged` 0 leaks (4 pre-existing upstream hits remain in `pithings/unkernel` files: `test/gl/debian-disk.mjs`, `web/src/keys.ts`, `web/test/desktop.test.ts`).
+- **Verification baseline:** `node --test` passing **82/82** across all 13 web suites (including ISO/IEC 18004 QR Reed-Solomon zero-syndrome proof and recovery burn-on-use), `web` `tsc -p .` 0 errors, `gitleaks --staged` 0 leaks (4 pre-existing upstream hits remain in `pithings/unkernel` files: `test/gl/debian-disk.mjs`, `web/src/keys.ts`, `web/test/desktop.test.ts`).
 
 ## Known Quirks & Engine Gotchas
 
@@ -30,7 +30,8 @@ Updated: 2026-12-27
 
 ## Pending User Actions / Optional Follow-Ups
 
-- Enroll fresh QR 2FA inside `/admin` (click **Set up 2FA**, scan QR, download 8 recovery keys) and delete any old authenticator entry on phone.
+- **QR 2FA enrolled live:** Confirmed `1` row in remote D1 `admin_2fa_guard` with `totp_enabled = 1`; old `ADMIN_TOTP_SECRET` Worker secret deleted.
+- Delete any old authenticator entry on phone (if not already removed).
 - Revoke any leftover temporary Cloudflare API token, delete downloaded Google `client_secret_*.json`, and rotate `GOOGLE_CLIENT_SECRET` if previously shared.
 - Publish the Google OAuth app (Branding → Publish app) to lift the 100-user Testing cap.
 - Run **Actions → Release → Run workflow** on `Shaikhabdulh/unkernel` (~1 h first run) to publish an ABI-9 release and deploy straight from `main`.
