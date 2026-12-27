@@ -268,9 +268,9 @@ export function SessionProfiles() {
 		try {
 			const client = new GoogleDriveBackupClient({ getToken: async (o) => (await getAccessToken(o)).accessToken });
 			await client.deleteBackup(summary);
-			setBackups((prev) => prev.filter((b) => b.manifestFileId !== summary.manifestFileId));
+			await refreshDrive();
 			setDriveActivity(`Deleted "${summary.name}" from Drive`, "ok");
-			setNote(`Deleted Google Drive backup "${summary.name}". Local browser data is unchanged.`);
+			setNote(`Deleted Google Drive backup "${summary.name}" and any orphaned files from your Drive app folder. (Drive's Storage meter can take a few minutes to update; local browser data is unchanged.)`);
 		} catch (e) {
 			setDriveActivity("Drive delete failed", "err", 4000);
 			setNote(`Drive delete failed: ${(e as Error)?.message ?? e}`);

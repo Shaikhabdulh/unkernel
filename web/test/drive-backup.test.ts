@@ -231,13 +231,23 @@ test("loadBackup rejects malformed manifest JSON missing required fields", async
 	);
 });
 
-test("deleteBackup removes manifest first and ignores 404 for already-removed files", async () => {
+test("deleteBackup removes manifest first, sweeps orphaned files for the same profileId, and ignores 404", async () => {
 	const deletedOrder: string[] = [];
 	const client = new GoogleDriveBackupClient({
 		getToken: async () => "tok",
 		fetchImpl: async (input, init) => {
+			const url = new URL(String(input));
+			if ((init?.method ?? "GET") === "GET" && url.pathname === "/drive/v3/files") {
+				return Response.json({
+					files: [
+						{ id: "m1", name: "manifest.json", appProperties: { kwProfileId: "default", kwKind: "manifest" } },
+						{ id: "d-orphan", name: "data.kwsparse.gz", appProperties: { kwProfileId: "default", kwKind: "disk" } },
+						{ id: "other", name: "data.kwsparse.gz", appProperties: { kwProfileId: "other123", kwKind: "disk" } },
+					],
+				});
+			}
 			assert.equal(init?.method, "DELETE");
-			const id = String(input).split("/").pop()!;
+			const id = url.pathname.split("/").pop()!;
 			deletedOrder.push(id);
 			return new Response(null, { status: id === "d1" ? 404 : 204 });
 		},
@@ -246,5 +256,9 @@ test("deleteBackup removes manifest first and ignores 404 for already-removed fi
 		profileId: "default", name: "Default", exportedAt: 1000, diskBytes: 10, snapshotBytes: 5,
 		distro: "debian", manifestFileId: "m1", diskFileId: "d1", snapshotFileId: "s1",
 	});
-	assert.deepEqual(deletedOrder, ["m1", "d1", "s1"]);
+	assert.equal(deletedOrder[0], "m1");
+	assert.ok(deletedOrder.includes("d1"));
+	assert.ok(deletedOrder.includes("s1"));
+	assert.ok(deletedOrder.includes("d-orphan"));
+	assert.ok(!deletedOrder.includes("other"));
 });

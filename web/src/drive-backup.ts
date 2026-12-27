@@ -295,10 +295,31 @@ export class GoogleDriveBackupClient {
 		return { manifest, disk, snapshot };
 	}
 
-	/** Delete all Drive files belonging to a backup summary (manifest first; tolerates 404). */
+	/**
+	 * Delete all Drive files belonging to a backup summary (manifest first,
+	 * plus any orphaned disk/snapshot files tagged with the same profileId).
+	 */
 	async deleteBackup(summary: DriveBackupSummary): Promise<void> {
-		const ids = [summary.manifestFileId, summary.diskFileId, summary.snapshotFileId].filter((id): id is string => Boolean(id));
-		for (const id of ids) {
+		const orderedIds: string[] = [];
+		const seen = new Set<string>();
+		const push = (id: string | undefined) => {
+			if (id && !seen.has(id)) {
+				seen.add(id);
+				orderedIds.push(id);
+			}
+		};
+		push(summary.manifestFileId);
+		push(summary.diskFileId);
+		push(summary.snapshotFileId);
+		try {
+			const files = await this.#listRaw();
+			for (const f of files) {
+				if (f.appProperties?.kwProfileId === summary.profileId) push(f.id);
+			}
+		} catch {
+			// Still proceed with the known IDs from the summary.
+		}
+		for (const id of orderedIds) {
 			try {
 				await this.#request(`${DRIVE_API}/${encodeURIComponent(id)}`, { method: "DELETE" });
 			} catch (e) {
