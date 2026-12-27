@@ -277,6 +277,8 @@ export default defineConfig({
 				{ route: "/release/**", handler: "./server/release.ts" },
 				// Stateless Google OAuth 2.0 + PKCE endpoints (server/auth-google.ts).
 				{ route: "/api/auth/google/**", handler: "./server/auth-google.ts" },
+				// Lightweight live tab presence ping for /admin (server/presence.ts).
+				{ route: "/api/presence", handler: "./server/presence.ts" },
 				// Read-only D1 admin access API and dashboard (server/admin-api.ts, server/admin.ts).
 				{ route: "/api/admin/**", handler: "./server/admin-api.ts" },
 				{ route: "/admin", handler: "./server/admin.ts" },
@@ -306,6 +308,7 @@ export default defineConfig({
 				"/release/**": { headers: { "cross-origin-resource-policy": "same-origin" } },
 				"/deb/**": { headers: { "cross-origin-resource-policy": "same-origin" } },
 				"/api/auth/**": { headers: { "cache-control": "no-store" } },
+				"/api/presence": { headers: { "cache-control": "no-store" } },
 				"/api/admin/**": { headers: { "cache-control": "no-store" } },
 				"/admin": { headers: { "cache-control": "no-store" } },
 				"/admin/**": { headers: { "cache-control": "no-store" } },

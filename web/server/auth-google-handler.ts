@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // Pure Request -> Response handler for Google OAuth 2.0 + PKCE (wrapped by
 // server/auth-google.ts for Nitro; imported directly by unit tests).
-import { extractRequestMeta, recordAccessEvent, type AccessEventType, type D1DatabaseLike } from "./access-db.ts";
+import { extractRequestMeta, recordAccessEvent, removePresenceForUser, type AccessEventType, type D1DatabaseLike } from "./access-db.ts";
 import { emitObsLog, reqCountry } from "./obs-log.ts";
 import {
 	createPkcePair, createState, formatSetCookie, parseCookies,
@@ -207,6 +207,7 @@ export async function handleGoogleAuth(
 		const session = await unsealCookie<AuthSession>(cookies[AUTH_COOKIE], env.cookieSecret);
 		if (session?.refreshToken) {
 			await tryLogAccess(db, req, env.cookieSecret, session, "sign_out");
+			if (db) await removePresenceForUser(db, session.sub).catch(() => {});
 			emitObsLog("info", "auth.logout", { route: "/api/auth/google/logout", method: "POST", status: 200, country: reqCountry(req) });
 			await fetchImpl("https://oauth2.googleapis.com/revoke", {
 				method: "POST",

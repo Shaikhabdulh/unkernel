@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Zero-dependency RFC 6238 TOTP (HMAC-SHA1, 6 digits, 30 s step) using Web
+// Crypto API so it runs identically on Cloudflare Workers and Node 24.
+
+const BASE32_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const TOTP_STEP_S = 30;
+const TOTP_DIGITS = 6;
+const MIN_SECRET_BYTES = 10;
+
+export interface AdminTotpConfig {
+	/** True when ADMIN_TOTP_SECRET env var is present (even if malformed, fail closed). */
+	configured: boolean;
+	/** Decoded raw key bytes when valid; null when unset or invalid. */
+	key: Uint8Array | null;
+}
+
+/** Decode an RFC 4648 Base32 secret (case-insensitive, ignores spaces, hyphens, '='). */
+export function decodeBase32(raw: string): Uint8Array | null {
+	const cleaned = raw.toUpperCase().replace(/[\s=-]+/g, "");
+	if (!cleaned) return null;
+	let bits = 0;
+	let value = 0;
+	const out: number[] = [];
+	for (let i = 0; i < cleaned.length; i++) {
+		const idx = BASE32_ALPHA.indexOf(cleaned[i]!);
+		if (idx < 0) return null;
+		value = (value << 5) | idx;
+		bits += 5;
+		if (bits >= 8) {
+			out.push((value >>> (bits - 8)) & 0xff);
+			bits -= 8;
+		}
+	}
+	return new Uint8Array(out);
+}
+
+/** Read ADMIN_TOTP_SECRET. Empty/unset disables 2FA; malformed fails closed. */
+export function readAdminTotpConfig(env: Record<string, unknown> = {}): AdminTotpConfig {
+	const raw = typeof env.ADMIN_TOTP_SECRET === "string" ? env.ADMIN_TOTP_SECRET.trim() : "";
+	if (!raw) return { configured: false, key: null };
+	const key = decodeBase32(raw);
+	if (!key || key.byteLength < MIN_SECRET_BYTES) return { configured: true, key: null };
+	return { configured: true, key };
+}
+
+/** Compute the 6-digit HOTP/TOTP value for a given integer time step. */
+export async function totpAtStep(secret: Uint8Array, step: number): Promise<string> {
+	const counter = new Uint8Array(8);
+	let n = BigInt(step);
+	for (let i = 7; i >= 0; i--) {
+		counter[i] = Number(n & 0xffn);
+		n >>= 8n;
+	}
+	const key = await crypto.subtle.importKey(
+		"raw",
+		secret as Uint8Array<ArrayBuffer>,
+		{ name: "HMAC", hash: "SHA-1" },
+		false,
+		["sign"],
+	);
+	const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, counter));
+	const offset = mac[mac.length - 1]! & 0x0f;
+	const bin =
+		((mac[offset]! & 0x7f) << 24)
+		| (mac[offset + 1]! << 16)
+		| (mac[offset + 2]! << 8)
+		| mac[offset + 3]!;
+	return String(bin % 10 ** TOTP_DIGITS).padStart(TOTP_DIGITS, "0");
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+	if (a.length !== b.length) return false;
+	let diff = 0;
+	for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+	return diff === 0;
+}
+
+/** Verify a 6-digit TOTP code with ±1 step drift and replay rejection. */
+export async function verifyTotpCode(
+	secret: Uint8Array,
+	rawCode: string,
+	nowMs: number = Date.now(),
+	lastAcceptedStep: number = -1,
+): Promise<{ ok: true; step: number } | { ok: false }> {
+	const code = rawCode.replace(/\s+/g, "");
+	if (!/^\d{6}$/.test(code)) return { ok: false };
+	const currentStep = Math.floor(nowMs / 1000 / TOTP_STEP_S);
+	let matchedStep = -1;
+	for (const delta of [-1, 0, 1]) {
+		const step = currentStep + delta;
+		if (step < 0) continue;
+		const expected = await totpAtStep(secret, step);
+		if (timingSafeEqualStr(code, expected) && step > matchedStep) matchedStep = step;
+	}
+	if (matchedStep < 0 || matchedStep <= lastAcceptedStep) return { ok: false };
+	return { ok: true, step: matchedStep };
+}

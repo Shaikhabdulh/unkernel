@@ -5,6 +5,7 @@ import { defineHandler } from "nitro";
 import { readAdminEmails, type D1DatabaseLike } from "./access-db.ts";
 import { handleAdminApi } from "./admin-handler.ts";
 import { readAuthEnv } from "./auth-crypto.ts";
+import { readAdminTotpConfig } from "./totp.ts";
 
 type WorkerEnv = Record<string, unknown> & { DB?: D1DatabaseLike };
 
@@ -14,5 +15,5 @@ export default defineHandler((event) => {
 		?? (event.context as { cloudflare?: { env?: WorkerEnv } }).cloudflare?.env;
 	const envObj: WorkerEnv = cfEnv ?? (process.env as WorkerEnv);
 	const authEnv = readAuthEnv(envObj as Record<string, string | undefined>);
-	return handleAdminApi(event.req, authEnv, readAdminEmails(envObj), cfEnv?.DB ?? null);
+	return handleAdminApi(event.req, authEnv, readAdminEmails(envObj), cfEnv?.DB ?? null, Date.now(), readAdminTotpConfig(envObj));
 });

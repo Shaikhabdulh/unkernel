@@ -5,6 +5,7 @@ import { defineHandler } from "nitro";
 import { readAdminEmails } from "./access-db.ts";
 import { handleAdminPage } from "./admin-page.ts";
 import { readAuthEnv } from "./auth-crypto.ts";
+import { readAdminTotpConfig } from "./totp.ts";
 
 export default defineHandler((event) => {
 	const cfEnv =
@@ -12,5 +13,5 @@ export default defineHandler((event) => {
 		?? (event.context as { cloudflare?: { env?: Record<string, unknown> } }).cloudflare?.env;
 	const envObj = cfEnv ?? (process.env as Record<string, unknown>);
 	const authEnv = readAuthEnv(envObj as Record<string, string | undefined>);
-	return handleAdminPage(event.req, authEnv, readAdminEmails(envObj));
+	return handleAdminPage(event.req, authEnv, readAdminEmails(envObj), Date.now(), readAdminTotpConfig(envObj));
 });

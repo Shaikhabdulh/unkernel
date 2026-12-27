@@ -47,6 +47,26 @@ export interface RecordAccessEventInput {
 	userAgent?: string | null;
 }
 
+export interface AdminHourlyBucket {
+	hourMs: number;
+	signIns: number;
+	refreshes: number;
+	signOuts: number;
+}
+
+export interface AdminCountryRow {
+	country: string;
+	count: number;
+}
+
+export interface AdminLiveCounts {
+	total: number;
+	signedIn: number;
+	guests: number;
+	tabs: number;
+	windowMs: number;
+}
+
 export interface AdminOverview {
 	dbBound: boolean;
 	now: number;
@@ -57,7 +77,11 @@ export interface AdminOverview {
 		active30d: number;
 		signIns24h: number;
 		refreshes24h: number;
+		signOuts24h: number;
 	};
+	live: AdminLiveCounts;
+	hourly: AdminHourlyBucket[];
+	countries: AdminCountryRow[];
 }
 
 export interface AdminUserRow {
@@ -72,6 +96,7 @@ export interface AdminUserRow {
 	lastCountry: string | null;
 	lastIpHash: string | null;
 	lastUserAgent: string | null;
+	online: boolean;
 }
 
 export interface AdminEventRow {
@@ -88,6 +113,10 @@ export interface AdminEventRow {
 
 const VALID_EVENTS = new Set<AccessEventType>(["sign_in", "token_refresh", "sign_out"]);
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+export const LIVE_WINDOW_MS = 5 * 60_000;
+export const ADMIN_2FA_MAX_FAILS = 5;
+export const ADMIN_2FA_LOCK_MS = 15 * 60_000;
 const enc = new TextEncoder();
 
 /** Parse comma-separated ADMIN_EMAILS (lowercased, trimmed). Empty set fails closed. */
@@ -186,11 +215,95 @@ export async function recordAccessEvent(db: D1DatabaseLike, input: RecordAccessE
 	}
 }
 
-/** Read-only summary counters (SELECT only). */
+/** Upsert a tab presence heartbeat and optionally prune stale rows (>1 h). */
+export async function recordPresenceHeartbeat(
+	db: D1DatabaseLike,
+	input: { sessionId: string; userSub: string | null; country: string | null; at?: number; prune?: boolean },
+): Promise<void> {
+	const at = input.at ?? Date.now();
+	const upsert = db.prepare(
+		`INSERT INTO presence (session_id, user_sub, country, last_seen_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(session_id) DO UPDATE SET
+			user_sub = excluded.user_sub,
+			country = COALESCE(excluded.country, presence.country),
+			last_seen_at = MAX(presence.last_seen_at, excluded.last_seen_at)`,
+	).bind(input.sessionId, input.userSub, input.country, at);
+	if (input.prune) {
+		const pruneStmt = db.prepare(`DELETE FROM presence WHERE last_seen_at < ?`).bind(at - HOUR_MS);
+		if (typeof db.batch === "function") await db.batch([upsert, pruneStmt]);
+		else { await upsert.run(); await pruneStmt.run(); }
+	} else {
+		await upsert.run();
+	}
+}
+
+export async function removePresenceSession(db: D1DatabaseLike, sessionId: string): Promise<void> {
+	await db.prepare(`DELETE FROM presence WHERE session_id = ?`).bind(sessionId).run();
+}
+
+export async function removePresenceForUser(db: D1DatabaseLike, userSub: string): Promise<void> {
+	await db.prepare(`DELETE FROM presence WHERE user_sub = ?`).bind(userSub).run();
+}
+
+export interface Admin2faGuardState {
+	fails: number;
+	lockedUntil: number;
+	lastStep: number;
+}
+
+export async function getAdmin2faGuard(db: D1DatabaseLike, sub: string): Promise<Admin2faGuardState> {
+	const row = await db.prepare(
+		`SELECT fails, locked_until, last_step FROM admin_2fa_guard WHERE sub = ?`,
+	).bind(sub).first<Record<string, number>>();
+	if (!row) return { fails: 0, lockedUntil: 0, lastStep: -1 };
+	return {
+		fails: Number(row.fails ?? 0),
+		lockedUntil: Number(row.locked_until ?? 0),
+		lastStep: Number(row.last_step ?? -1),
+	};
+}
+
+export async function recordAdmin2faFailure(db: D1DatabaseLike, sub: string, now: number = Date.now()): Promise<Admin2faGuardState> {
+	const lockAt = now + ADMIN_2FA_LOCK_MS;
+	await db.prepare(
+		`INSERT INTO admin_2fa_guard (sub, fails, locked_until, last_step)
+		VALUES (?, 1, 0, -1)
+		ON CONFLICT(sub) DO UPDATE SET
+			fails = CASE
+				WHEN admin_2fa_guard.locked_until > ? THEN admin_2fa_guard.fails
+				WHEN admin_2fa_guard.locked_until > 0 THEN 1
+				ELSE admin_2fa_guard.fails + 1
+			END,
+			locked_until = CASE
+				WHEN admin_2fa_guard.locked_until > ? THEN admin_2fa_guard.locked_until
+				WHEN admin_2fa_guard.locked_until > 0 THEN 0
+				WHEN admin_2fa_guard.fails + 1 >= ? THEN ?
+				ELSE 0
+			END`,
+	).bind(sub, now, now, ADMIN_2FA_MAX_FAILS, lockAt).run();
+	return getAdmin2faGuard(db, sub);
+}
+
+export async function recordAdmin2faSuccess(db: D1DatabaseLike, sub: string, step: number): Promise<void> {
+	await db.prepare(
+		`INSERT INTO admin_2fa_guard (sub, fails, locked_until, last_step)
+		VALUES (?, 0, 0, ?)
+		ON CONFLICT(sub) DO UPDATE SET
+			fails = 0,
+			locked_until = 0,
+			last_step = MAX(admin_2fa_guard.last_step, excluded.last_step)`,
+	).bind(sub, step).run();
+}
+
+/** Read-only summary counters, live presence, 24h hourly buckets, and top countries (SELECT only). */
 export async function queryAdminOverview(db: D1DatabaseLike, now: number = Date.now()): Promise<AdminOverview> {
 	const t24h = now - DAY_MS;
 	const t7d = now - 7 * DAY_MS;
 	const t30d = now - 30 * DAY_MS;
+	const tLive = now - LIVE_WINDOW_MS;
+	const endHour = Math.floor(now / HOUR_MS);
+	const startHour = endHour - 23;
 
 	const userCounts = await db.prepare(
 		`SELECT
@@ -204,11 +317,52 @@ export async function queryAdminOverview(db: D1DatabaseLike, now: number = Date.
 	const eventCounts = await db.prepare(
 		`SELECT
 			COALESCE(SUM(CASE WHEN event = 'sign_in' THEN 1 ELSE 0 END), 0) AS signIns24h,
-			COALESCE(SUM(CASE WHEN event = 'token_refresh' THEN 1 ELSE 0 END), 0) AS refreshes24h
+			COALESCE(SUM(CASE WHEN event = 'token_refresh' THEN 1 ELSE 0 END), 0) AS refreshes24h,
+			COALESCE(SUM(CASE WHEN event = 'sign_out' THEN 1 ELSE 0 END), 0) AS signOuts24h
 		FROM access_events
 		WHERE at >= ?`,
 	).bind(t24h).first<Record<string, number>>();
 
+	const liveRow = await db.prepare(
+		`SELECT
+			COUNT(*) AS tabs,
+			COUNT(DISTINCT CASE WHEN user_sub IS NOT NULL THEN user_sub END) AS signedIn,
+			COUNT(DISTINCT CASE WHEN user_sub IS NULL THEN session_id END) AS guests
+		FROM presence
+		WHERE last_seen_at >= ?`,
+	).bind(tLive).first<Record<string, number>>();
+
+	const hourlyRows = await db.prepare(
+		`SELECT
+			CAST(at / 3600000 AS INTEGER) AS h,
+			COALESCE(SUM(CASE WHEN event = 'sign_in' THEN 1 ELSE 0 END), 0) AS si,
+			COALESCE(SUM(CASE WHEN event = 'token_refresh' THEN 1 ELSE 0 END), 0) AS rf,
+			COALESCE(SUM(CASE WHEN event = 'sign_out' THEN 1 ELSE 0 END), 0) AS so
+		FROM access_events
+		WHERE at >= ?
+		GROUP BY h`,
+	).bind(startHour * HOUR_MS).all<Record<string, number>>();
+
+	const bucketMap = new Map<number, { si: number; rf: number; so: number }>();
+	for (const r of hourlyRows.results) {
+		bucketMap.set(Number(r.h), { si: Number(r.si ?? 0), rf: Number(r.rf ?? 0), so: Number(r.so ?? 0) });
+	}
+	const hourly: AdminHourlyBucket[] = [];
+	for (let h = startHour; h <= endHour; h++) {
+		const b = bucketMap.get(h);
+		hourly.push({ hourMs: h * HOUR_MS, signIns: b?.si ?? 0, refreshes: b?.rf ?? 0, signOuts: b?.so ?? 0 });
+	}
+
+	const countryRows = await db.prepare(
+		`SELECT COALESCE(NULLIF(last_country, ''), '??') AS country, COUNT(*) AS count
+		FROM users
+		GROUP BY country
+		ORDER BY count DESC, country ASC
+		LIMIT 8`,
+	).all<Record<string, unknown>>();
+
+	const signedIn = Number(liveRow?.signedIn ?? 0);
+	const guests = Number(liveRow?.guests ?? 0);
 	return {
 		dbBound: true,
 		now,
@@ -219,7 +373,17 @@ export async function queryAdminOverview(db: D1DatabaseLike, now: number = Date.
 			active30d: Number(userCounts?.active30d ?? 0),
 			signIns24h: Number(eventCounts?.signIns24h ?? 0),
 			refreshes24h: Number(eventCounts?.refreshes24h ?? 0),
+			signOuts24h: Number(eventCounts?.signOuts24h ?? 0),
 		},
+		live: {
+			total: signedIn + guests,
+			signedIn,
+			guests,
+			tabs: Number(liveRow?.tabs ?? 0),
+			windowMs: LIVE_WINDOW_MS,
+		},
+		hourly,
+		countries: countryRows.results.map((r) => ({ country: String(r.country), count: Number(r.count ?? 0) })),
 	};
 }
 
@@ -253,12 +417,13 @@ export function isValidAccessEvent(raw: string): raw is AccessEventType {
 /** Read-only paginated user list (SELECT only). */
 export async function queryAdminUsers(
 	db: D1DatabaseLike,
-	opts: { q?: string; sort?: UserSortKey; limit?: number; offset?: number } = {},
+	opts: { q?: string; sort?: UserSortKey; limit?: number; offset?: number; now?: number } = {},
 ): Promise<{ total: number; limit: number; offset: number; users: AdminUserRow[] }> {
 	const limit = clampInt(opts.limit, 50, 1, 100);
 	const offset = clampInt(opts.offset, 0, 0, 100_000);
 	const sort = opts.sort ?? "last_seen";
 	const q = opts.q?.trim() ?? "";
+	const tLive = (opts.now ?? Date.now()) - LIVE_WINDOW_MS;
 
 	const where = q ? "WHERE email LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\'" : "";
 	const filterParams = q ? [`%${escapeLike(q)}%`, `%${escapeLike(q)}%`] : [];
@@ -271,12 +436,13 @@ export async function queryAdminUsers(
 		`SELECT
 			sub, email, name, first_seen_at, last_seen_at,
 			sign_in_count, refresh_count, last_event,
-			last_country, last_ip_hash, last_user_agent
+			last_country, last_ip_hash, last_user_agent,
+			EXISTS (SELECT 1 FROM presence p WHERE p.user_sub = users.sub AND p.last_seen_at >= ?) AS online
 		FROM users
 		${where}
 		ORDER BY ${USER_ORDER_BY[sort]}
 		LIMIT ? OFFSET ?`,
-	).bind(...filterParams, limit, offset).all<Record<string, unknown>>();
+	).bind(tLive, ...filterParams, limit, offset).all<Record<string, unknown>>();
 
 	return {
 		total: Number(countRow?.total ?? 0),
@@ -294,6 +460,7 @@ export async function queryAdminUsers(
 			lastCountry: r.last_country === null || r.last_country === undefined ? null : String(r.last_country),
 			lastIpHash: r.last_ip_hash === null || r.last_ip_hash === undefined ? null : String(r.last_ip_hash),
 			lastUserAgent: r.last_user_agent === null || r.last_user_agent === undefined ? null : String(r.last_user_agent),
+			online: Boolean(r.online),
 		})),
 	};
 }

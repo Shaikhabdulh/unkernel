@@ -16,8 +16,15 @@ import { handleAdminApi } from "../server/admin-handler.ts";
 import { handleAdminPage } from "../server/admin-page.ts";
 import { formatSetCookie, sealCookie, type AuthEnv, type AuthSession } from "../server/auth-crypto.ts";
 import { handleGoogleAuth } from "../server/auth-google-handler.ts";
+import { handlePresence } from "../server/presence-handler.ts";
+import { decodeBase32, readAdminTotpConfig, totpAtStep, verifyTotpCode } from "../server/totp.ts";
 
-const SCHEMA_SQL = readFileSync(path.join(import.meta.dirname, "../migrations/0001_access_log.sql"), "utf8");
+const SCHEMA_SQL =
+	readFileSync(path.join(import.meta.dirname, "../migrations/0001_access_log.sql"), "utf8")
+	+ "\n"
+	+ readFileSync(path.join(import.meta.dirname, "../migrations/0002_presence_and_2fa.sql"), "utf8");
+// RFC 6238 Appendix B test vector key ("12345678901234567890" in Base32).
+const TOTP_BASE32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const HEX_SECRET = Buffer.from(Uint8Array.from({ length: 32 }, (_, i) => i)).toString("hex");
 const authEnv: AuthEnv = {
 	clientId: "test-client.apps.googleusercontent.com",
@@ -294,9 +301,18 @@ test("handleAdminApi enforces auth, ADMIN_EMAILS fail-closed, and GET-only read-
 		);
 		assert.equal(ovRes.status, 200);
 		assert.equal(ovRes.headers.get("cache-control"), "no-store");
-		const ov = await ovRes.json() as { dbBound: boolean; totals: Record<string, number> };
+		const ov = await ovRes.json() as {
+			dbBound: boolean;
+			totals: Record<string, number>;
+			live: { total: number; signedIn: number; guests: number; tabs: number; windowMs: number };
+			hourly: unknown[];
+			countries: Array<{ country: string; count: number }>;
+		};
 		assert.equal(ov.dbBound, true);
-		assert.deepEqual(ov.totals, { users: 3, active24h: 1, active7d: 2, active30d: 2, signIns24h: 1, refreshes24h: 1 });
+		assert.deepEqual(ov.totals, { users: 3, active24h: 1, active7d: 2, active30d: 2, signIns24h: 1, refreshes24h: 1, signOuts24h: 0 });
+		assert.deepEqual(ov.live, { total: 0, signedIn: 0, guests: 0, tabs: 0, windowMs: 300_000 });
+		assert.equal(ov.hourly.length, 24);
+		assert.equal(ov.countries[0]?.country, "DE");
 
 		// LIKE wildcard escaping for '%' and '_'
 		const searchRes = await handleAdminApi(
@@ -367,4 +383,237 @@ test("handleAdminPage gates access, escapes HTML, and ships nonce CSP without in
 	assert.match(html, /Read-only/i);
 	assert.ok(!html.includes("<img src=x onerror=alert(1)>"));
 	assert.ok(!html.includes("innerHTML"));
+});
+
+test("totp verifies RFC 6238 vector, allows +/-1 step drift, and rejects replays", async () => {
+	const cfg = readAdminTotpConfig({ ADMIN_TOTP_SECRET: TOTP_BASE32 });
+	assert.equal(cfg.configured, true);
+	assert.ok(cfg.key && cfg.key.byteLength === 20);
+	assert.equal(readAdminTotpConfig({}).configured, false);
+	const bad = readAdminTotpConfig({ ADMIN_TOTP_SECRET: "not-base32!!!" });
+	assert.equal(bad.configured, true);
+	assert.equal(bad.key, null);
+
+	// RFC 6238 SHA-1 vector at t=59s -> step 1 -> 287082
+	const key = decodeBase32(TOTP_BASE32)!;
+	const code = await totpAtStep(key, 1);
+	assert.equal(code, "287082");
+	const ok = await verifyTotpCode(key, code, 59_000, -1);
+	assert.deepEqual(ok, { ok: true, step: 1 });
+	// Replay of the exact same step is rejected.
+	assert.deepEqual(await verifyTotpCode(key, code, 59_000, 1), { ok: false });
+	// +1 step drift (t=30s -> step 1) accepted.
+	assert.deepEqual(await verifyTotpCode(key, code, 30_000, -1), { ok: true, step: 1 });
+	// +2 step drift rejected.
+	assert.deepEqual(await verifyTotpCode(key, code, 150_000, -1), { ok: false });
+});
+
+test("presence heartbeat counts unique live users and guests and cleans up on leave/prune", async () => {
+	const { db, raw } = makeSqliteD1();
+	try {
+		const now = 10 * 3_600_000;
+		const bobCookie = await authCookieFor(userSession);
+		// Cross-origin rejected
+		const xOrig = await handlePresence(
+			new Request("https://example.test/api/presence", {
+				method: "POST",
+				headers: { origin: "https://evil.test", "content-type": "application/json" },
+				body: JSON.stringify({ sid: "sess_1234567890abcdef" }),
+			}),
+			authEnv,
+			db,
+			now,
+		);
+		assert.equal(xOrig.status, 403);
+		// Same signed-in user across 2 tabs counts as 1 live user (2 tabs)
+		for (const sid of ["tab_a_1234567890ab", "tab_b_1234567890ab"]) {
+			const res = await handlePresence(
+				new Request("https://example.test/api/presence", {
+					method: "POST",
+					headers: { cookie: bobCookie, "cf-ipcountry": "IN", "content-type": "application/json" },
+					body: JSON.stringify({ sid, userSub: "spoofed" }),
+				}),
+				authEnv,
+				db,
+				now,
+			);
+			assert.equal(res.status, 204);
+		}
+		// 1 anonymous guest + 1 stale row (>1h old)
+		await handlePresence(
+			new Request("https://example.test/api/presence", {
+				method: "POST",
+				headers: { "cf-ipcountry": "US", "content-type": "application/json" },
+				body: JSON.stringify({ sid: "guest_1234567890ab" }),
+			}),
+			authEnv,
+			db,
+			now - 60_000,
+		);
+		await handlePresence(
+			new Request("https://example.test/api/presence", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ sid: "stale_1234567890ab" }),
+			}),
+			authEnv,
+			db,
+			now - 2 * 3_600_000,
+		);
+		await recordAccessEvent(db, {
+			sub: userSession.sub, email: userSession.email, name: userSession.name,
+			event: "sign_in", at: now - 10_000, country: "IN", ipHash: "1111222233334444", userAgent: "Chrome/159",
+		});
+
+		const admins = readAdminEmails({ ADMIN_EMAILS: "owner@example.test" });
+		const adminCookie = await authCookieFor(adminSession);
+		const ov = await (await handleAdminApi(
+			new Request("https://example.test/api/admin/overview", { headers: { cookie: adminCookie } }),
+			authEnv, admins, db, now,
+		)).json() as { live: { total: number; signedIn: number; guests: number; tabs: number } };
+		assert.deepEqual(ov.live, { total: 2, signedIn: 1, guests: 1, tabs: 3, windowMs: 300_000 });
+
+		const usersBody = await (await handleAdminApi(
+			new Request("https://example.test/api/admin/users", { headers: { cookie: adminCookie } }),
+			authEnv, admins, db, now,
+		)).json() as { users: Array<{ sub: string; online: boolean }> };
+		assert.equal(usersBody.users.find((u) => u.sub === userSession.sub)?.online, true);
+
+		// Verify body userSub was ignored (stored sub-user, never "spoofed")
+		const spoofed = raw.prepare("SELECT * FROM presence WHERE user_sub = 'spoofed'").all();
+		assert.equal(spoofed.length, 0);
+
+		// Leave removes guest row immediately; prune removes stale row
+		await handlePresence(
+			new Request("https://example.test/api/presence", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ sid: "guest_1234567890ab", leave: true }),
+			}),
+			authEnv, db, now,
+		);
+		await handlePresence(
+			new Request("https://example.test/api/presence", {
+				method: "POST",
+				headers: { cookie: bobCookie, "content-type": "application/json" },
+				body: JSON.stringify({ sid: "tab_a_1234567890ab" }),
+			}),
+			authEnv, db, now + 1000, { prune: true },
+		);
+		const leftRows = raw.prepare("SELECT session_id FROM presence ORDER BY session_id").all() as Array<{ session_id: string }>;
+		assert.deepEqual(leftRows.map((r) => r.session_id), ["tab_a_1234567890ab", "tab_b_1234567890ab"]);
+	} finally {
+		raw.close();
+	}
+});
+
+test("admin 2FA gates /admin and /api/admin, resists CSRF/replays, locks after 5 fails, and supports lock", async () => {
+	const { db, raw } = makeSqliteD1();
+	try {
+		const admins = readAdminEmails({ ADMIN_EMAILS: "owner@example.test" });
+		const adminCookie = await authCookieFor(adminSession);
+		const bobCookie = await authCookieFor(userSession);
+		const totp = readAdminTotpConfig({ ADMIN_TOTP_SECRET: TOTP_BASE32 });
+		const now = 1_766_810_000_000;
+		const validCode = await totpAtStep(totp.key!, Math.floor(now / 1000 / 30));
+
+		// Malformed secret fails closed with 503
+		const badTotp = readAdminTotpConfig({ ADMIN_TOTP_SECRET: "!!!" });
+		assert.equal((await handleAdminPage(new Request("https://example.test/admin", { headers: { cookie: adminCookie } }), authEnv, admins, now, badTotp)).status, 503);
+		assert.equal((await handleAdminApi(new Request("https://example.test/api/admin/overview", { headers: { cookie: adminCookie } }), authEnv, admins, db, now, badTotp)).status, 503);
+
+		// Before 2FA: /admin shows verification screen; /api/admin returns 403 2fa_required
+		const gateRes = await handleAdminPage(new Request("https://example.test/admin", { headers: { cookie: adminCookie } }), authEnv, admins, now, totp);
+		assert.equal(gateRes.status, 200);
+		assert.match(await gateRes.text(), /totp-code/);
+		const apiBlocked = await handleAdminApi(new Request("https://example.test/api/admin/overview", { headers: { cookie: adminCookie } }), authEnv, admins, db, now, totp);
+		assert.equal(apiBlocked.status, 403);
+		assert.equal((await apiBlocked.json() as { code: string }).code, "2fa_required");
+
+		// Cross-origin POST rejected
+		const csrf = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/verify", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://evil.test", "content-type": "application/json" },
+				body: JSON.stringify({ code: validCode }),
+			}),
+			authEnv, admins, db, now, totp,
+		);
+		assert.equal(csrf.status, 403);
+
+		// Valid code unlocks kw_admin_2fa cookie (SameSite=Strict, HttpOnly, Secure)
+		const verifyRes = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/verify", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ code: validCode }),
+			}),
+			authEnv, admins, db, now, totp,
+		);
+		assert.equal(verifyRes.status, 200);
+		const setCookie = verifyRes.headers.getSetCookie().find((c) => c.startsWith("kw_admin_2fa="))!;
+		assert.match(setCookie, /HttpOnly/);
+		assert.match(setCookie, /Secure/);
+		assert.match(setCookie, /SameSite=Strict/);
+		const twoFaCookie = setCookie.split(";")[0]!;
+
+		// Replaying the same code fails
+		const replay = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/verify", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ code: validCode }),
+			}),
+			authEnv, admins, db, now, totp,
+		);
+		assert.equal(replay.status, 401);
+
+		// Unlocked admin gets overview + dashboard; another account cannot reuse cookie
+		const unlockedApi = await handleAdminApi(
+			new Request("https://example.test/api/admin/overview", { headers: { cookie: `${adminCookie}; ${twoFaCookie}` } }),
+			authEnv, admins, db, now, totp,
+		);
+		assert.equal(unlockedApi.status, 200);
+		assert.equal((await unlockedApi.json() as { twoFactor: { enabled: boolean; verified: boolean } }).twoFactor.verified, true);
+		const dashHtml = await (await handleAdminPage(
+			new Request("https://example.test/admin", { headers: { cookie: `${adminCookie}; ${twoFaCookie}` } }),
+			authEnv, admins, now, totp,
+		)).text();
+		assert.match(dashHtml, /2FA active/);
+		assert.ok(!dashHtml.includes("innerHTML"));
+
+		const hijack = await handleAdminApi(
+			new Request("https://example.test/api/admin/overview", { headers: { cookie: `${bobCookie}; ${twoFaCookie}` } }),
+			authEnv, admins, db, now, totp,
+		);
+		assert.equal(hijack.status, 403);
+
+		// Lock endpoint clears cookie
+		const lockRes = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/lock", {
+				method: "POST",
+				headers: { cookie: `${adminCookie}; ${twoFaCookie}`, origin: "https://example.test" },
+			}),
+			authEnv, admins, db, now, totp,
+		);
+		assert.equal(lockRes.status, 200);
+		assert.match(lockRes.headers.getSetCookie().join(";"), /kw_admin_2fa=;.*Max-Age=0/);
+
+		// 4 more bad codes (1 replay already counted = 5 total) trigger 429 lockout
+		const futureStepCode = await totpAtStep(totp.key!, Math.floor((now + 60_000) / 1000 / 30));
+		const wrongCode = String((Number(futureStepCode) + 1) % 1_000_000).padStart(6, "0");
+		for (let i = 0; i < 4; i++) {
+			const res = await handleAdminApi(
+				new Request("https://example.test/api/admin/2fa/verify", {
+					method: "POST",
+					headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+					body: JSON.stringify({ code: wrongCode }),
+				}),
+				authEnv, admins, db, now + 60_000, totp,
+			);
+			assert.equal(res.status, i < 3 ? 401 : 429);
+		}
+	} finally {
+		raw.close();
+	}
 });

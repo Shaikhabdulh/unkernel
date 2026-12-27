@@ -17,6 +17,7 @@ import { GoogleDriveBackupClient, type DriveBackupSummary } from "./drive-backup
 import { readConfig } from "./config.ts";
 import { initDrop } from "./drop.ts";
 import { KW } from "./kw.ts";
+import { startPresenceHeartbeat } from "./presence.ts";
 import { previewEscape } from "./preview.ts";
 import { checkSupport } from "./sdk.ts";
 import { initTheme } from "./themes/index.ts";
@@ -52,6 +53,7 @@ const root = createRoot(document.getElementById("root")!);
 // Rendered at once (it replaces index.html's splash), so boot.ts finds the terminal's element.
 flushSync(() => root.render(<App />));
 initDrop();
+startPresenceHeartbeat();
 
 async function preflight(): Promise<boolean> {
 	ui.stage("preflight", "active");
