@@ -9,7 +9,9 @@ import { handleGoogleAuth } from "./auth-google-handler.ts";
 type WorkerEnv = Record<string, unknown> & { DB?: D1DatabaseLike };
 
 export default defineHandler((event) => {
-	const cfEnv = (event.context as { cloudflare?: { env?: WorkerEnv } }).cloudflare?.env;
+	const cfEnv =
+		(event.req as { runtime?: { cloudflare?: { env?: WorkerEnv } } }).runtime?.cloudflare?.env
+		?? (event.context as { cloudflare?: { env?: WorkerEnv } }).cloudflare?.env;
 	const envObj = (cfEnv ?? process.env) as Record<string, string | undefined>;
 	return handleGoogleAuth(event.req, readAuthEnv(envObj), fetch, cfEnv?.DB ?? null);
 });

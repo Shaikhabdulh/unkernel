@@ -9,7 +9,9 @@ import { readAuthEnv } from "./auth-crypto.ts";
 type WorkerEnv = Record<string, unknown> & { DB?: D1DatabaseLike };
 
 export default defineHandler((event) => {
-	const cfEnv = (event.context as { cloudflare?: { env?: WorkerEnv } }).cloudflare?.env;
+	const cfEnv =
+		(event.req as { runtime?: { cloudflare?: { env?: WorkerEnv } } }).runtime?.cloudflare?.env
+		?? (event.context as { cloudflare?: { env?: WorkerEnv } }).cloudflare?.env;
 	const envObj: WorkerEnv = cfEnv ?? (process.env as WorkerEnv);
 	const authEnv = readAuthEnv(envObj as Record<string, string | undefined>);
 	return handleAdminApi(event.req, authEnv, readAdminEmails(envObj), cfEnv?.DB ?? null);

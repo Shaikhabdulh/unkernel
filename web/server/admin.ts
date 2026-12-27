@@ -7,7 +7,9 @@ import { handleAdminPage } from "./admin-page.ts";
 import { readAuthEnv } from "./auth-crypto.ts";
 
 export default defineHandler((event) => {
-	const cfEnv = (event.context as { cloudflare?: { env?: Record<string, unknown> } }).cloudflare?.env;
+	const cfEnv =
+		(event.req as { runtime?: { cloudflare?: { env?: Record<string, unknown> } } }).runtime?.cloudflare?.env
+		?? (event.context as { cloudflare?: { env?: Record<string, unknown> } }).cloudflare?.env;
 	const envObj = cfEnv ?? (process.env as Record<string, unknown>);
 	const authEnv = readAuthEnv(envObj as Record<string, string | undefined>);
 	return handleAdminPage(event.req, authEnv, readAdminEmails(envObj));
