@@ -62,6 +62,25 @@ export function saveDriveAutoSaveMinutes(
 	}
 }
 
+/**
+ * Enable 15m auto-save the first time a profile is saved to or restored from
+ * Drive, without overriding an explicit "Off" choice stored by the user.
+ */
+export function enableDriveAutoSaveDefaultIfUnset(
+	profileId: string,
+	storage: Pick<Storage, "getItem" | "setItem"> | null = defaultStorage(),
+): boolean {
+	if (!storage) return false;
+	try {
+		const key = driveAutoSaveKeyForProfile(profileId);
+		if (storage.getItem(key) !== null) return false;
+		storage.setItem(key, "15");
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /** Lowercase hex SHA-256 digest used to skip uploading unchanged .kwsparse.gz backups. */
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
 	const buf = await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>);

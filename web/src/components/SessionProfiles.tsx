@@ -523,7 +523,7 @@ export function SessionProfiles() {
 										<tr>
 											<td className="py-1.5 pr-3 text-fg">Shared API limit</td>
 											<td className="py-1.5 pr-3">This app</td>
-											<td className="py-1.5">No flat daily cap on direct Drive API v3 (~1,000,000 units/min shared). Auto-save runs every <strong>15 min</strong> when enabled and pauses &amp; retries automatically on HTTP <code>429</code> or offline.</td>
+											<td className="py-1.5">No flat daily cap on direct Drive API v3 (~1,000,000 units/min shared). Auto-save turns on at <strong>15 min</strong> after your first save/restore (unless set Off) and pauses &amp; retries automatically on HTTP <code>429</code> or offline.</td>
 										</tr>
 										<tr>
 											<td className="py-1.5 pr-3 text-fg">Setup &amp; privacy</td>

@@ -51,7 +51,8 @@ import { sanitizeManifestSettings, type ProfileManifest } from "./archive.ts";
 import { createLocalBrowserStorage, type ExportedDiskData } from "./profile-storage.ts";
 import { getAccessToken } from "./auth-client.ts";
 import {
-	loadDriveAutoSaveMinutes, saveDriveAutoSaveMinutes, setDriveActivity, sha256Hex, shouldSkipDriveAutoSave,
+	enableDriveAutoSaveDefaultIfUnset, loadDriveAutoSaveMinutes, saveDriveAutoSaveMinutes,
+	setDriveActivity, sha256Hex, shouldSkipDriveAutoSave,
 	type DriveAutoSaveMinutes, type DriveAutoSaveStatus,
 } from "./drive-autosave.ts";
 import { DriveApiError, GoogleDriveBackupClient } from "./drive-backup.ts";
@@ -873,6 +874,12 @@ export function start(): void {
 				autoSaveLastHash = await sha256Hex(disk);
 				emitAutoSave({ state: "saved", lastSavedAt: saved.exportedAt, message: `Saved (${fmtSize(disk.byteLength)})` });
 			}
+			if (enableDriveAutoSaveDefaultIfUnset(profileId)) {
+				autoSaveMinutes = 15;
+				autoSaveBackoffMs = 0;
+				autoSaveBackoffUntil = 0;
+				scheduleAutoSave();
+			}
 			setDriveActivity(`Saved "${manifest.name}" to Drive`, "ok");
 			ui.hostLog(`[host] drive backup: saved "${manifest.name}" (${fmtSize(disk.byteLength)} disk${snapshot ? `, ${fmtSize(snapshot.byteLength)} session` : ""})`);
 			return saved;
@@ -898,6 +905,12 @@ export function start(): void {
 				(await KW.profiles!.list()).some((p) => p.id === summary.profileId) ? summary.profileId : undefined
 			);
 			const res = await KW.profiles!.importDecodedArchive!(decoded, { targetProfileId, name: decoded.manifest.name });
+			if (enableDriveAutoSaveDefaultIfUnset(res.profile.id) && res.profile.id === profileId) {
+				autoSaveMinutes = 15;
+				autoSaveBackoffMs = 0;
+				autoSaveBackoffUntil = 0;
+				scheduleAutoSave();
+			}
 			setDriveActivity(`Restored "${res.profile.name}"`, "ok");
 			return res;
 		} catch (e) {

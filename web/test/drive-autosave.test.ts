@@ -5,9 +5,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-	DRIVE_AUTOSAVE_OPTIONS, driveAutoSaveKeyForProfile, loadDriveAutoSaveMinutes,
-	normalizeDriveAutoSaveMinutes, saveDriveAutoSaveMinutes, sha256Hex,
-	shouldSkipDriveAutoSave,
+	DRIVE_AUTOSAVE_OPTIONS, driveAutoSaveKeyForProfile, enableDriveAutoSaveDefaultIfUnset,
+	loadDriveAutoSaveMinutes, normalizeDriveAutoSaveMinutes, saveDriveAutoSaveMinutes,
+	sha256Hex, shouldSkipDriveAutoSave,
 } from "../src/drive-autosave.ts";
 
 function fakeStorage(initial: Record<string, string> = {}) {
@@ -69,4 +69,20 @@ test("shouldSkipDriveAutoSave handles disabled, offline, busy, unsigned, stopped
 	assert.equal(shouldSkipDriveAutoSave({ ...base, online: false }), "offline");
 	assert.equal(shouldSkipDriveAutoSave({ ...base, busy: true }), "busy");
 	assert.equal(shouldSkipDriveAutoSave({ ...base, backoffUntil: 5000 }), "backoff");
+});
+
+test("enableDriveAutoSaveDefaultIfUnset enables 15m only when user has never chosen", () => {
+	const s = fakeStorage();
+	// Never set -> auto-enables 15m
+	assert.equal(enableDriveAutoSaveDefaultIfUnset("default", s), true);
+	assert.equal(loadDriveAutoSaveMinutes("default", s), 15);
+	// Already 15m -> no-op
+	assert.equal(enableDriveAutoSaveDefaultIfUnset("default", s), false);
+	// Explicitly turned Off ("0") -> must respect user choice and stay Off
+	saveDriveAutoSaveMinutes("default", 0, s);
+	assert.equal(enableDriveAutoSaveDefaultIfUnset("default", s), false);
+	assert.equal(loadDriveAutoSaveMinutes("default", s), 0);
+	// Separate profile still unset -> independently enables 15m
+	assert.equal(enableDriveAutoSaveDefaultIfUnset("abc12345", s), true);
+	assert.equal(loadDriveAutoSaveMinutes("abc12345", s), 15);
 });
