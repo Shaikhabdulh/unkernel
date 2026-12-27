@@ -5,7 +5,7 @@
 // SELECT-only. Optional RFC 6238 TOTP 2FA uses POST /api/admin/2fa/{verify,lock}
 // with SameSite=Strict HttpOnly cookies, same-origin CSRF checks, and D1 lockout.
 import {
-	getAdmin2faGuard, isAdminSession, isValidAccessEvent, LIVE_WINDOW_MS, parseUserSort,
+	clearAccessEvents, getAdmin2faGuard, isAdminSession, isValidAccessEvent, LIVE_WINDOW_MS, parseUserSort,
 	queryAdminEvents, queryAdminOverview, queryAdminUsers, recordAdmin2faFailure,
 	recordAdmin2faSuccess, type AccessEventType, type D1DatabaseLike,
 } from "./access-db.ts";
@@ -87,18 +87,19 @@ export async function handleAdminApi(
 	const secure = isHttps(req);
 	const clear2fa = formatSetCookie(ADMIN_2FA_COOKIE, "", { maxAge: 0, secure, sameSite: "Strict" });
 	const is2faPost = route === "/2fa/verify" || route === "/2fa/lock";
+	const isClearPost = route === "/events/clear";
 
-	if (is2faPost) {
+	if (is2faPost || isClearPost) {
 		if (req.method !== "POST") {
 			return json({ error: "Method not allowed" }, 405, { allow: "POST" });
 		}
 		if (!isSameOrigin(req)) {
-			emitObsLog("warn", "admin.2fa.denied", { route: url.pathname, method: "POST", status: 403, country: reqCountry(req), reason: "cross_origin" });
+			emitObsLog("warn", isClearPost ? "admin.denied" : "admin.2fa.denied", { route: url.pathname, method: "POST", status: 403, country: reqCountry(req), reason: "cross_origin" });
 			return json({ error: "Cross-origin request rejected" }, 403);
 		}
 	} else if (req.method !== "GET") {
 		emitObsLog("warn", "admin.denied", { route: url.pathname, method: req.method, status: 405, country: reqCountry(req), reason: "method_not_allowed" });
-		return json({ error: "Read-only admin API accepts GET only" }, 405, { allow: "GET" });
+		return json({ error: "Admin data API accepts GET only" }, 405, { allow: "GET" });
 	}
 
 	if (!env) {
@@ -179,6 +180,36 @@ export async function handleAdminApi(
 		});
 		emitObsLog("info", "admin.2fa.ok", { route: url.pathname, method: "POST", status: 200, country: reqCountry(req) });
 		return json({ ok: true, expiresAt: payload.exp }, 200, {}, [twoFaCookie]);
+	}
+
+	if (isClearPost) {
+		if (totp.configured) {
+			if (!totp.key) return json({ error: "2FA configuration is invalid" }, 503);
+			if (!(await isAdmin2faVerified(req, env, session, now))) {
+				emitObsLog("warn", "admin.denied", { route: url.pathname, method: "POST", status: 403, country: reqCountry(req), reason: "2fa_required" });
+				return json({ error: "2FA verification required", code: "2fa_required" }, 403);
+			}
+		}
+		if (!db) return json({ error: "D1 database binding (DB) is not configured", dbBound: false }, 503);
+		const raw = await req.text().catch(() => "");
+		let confirm = "";
+		try {
+			const parsed = JSON.parse(raw) as { confirm?: unknown };
+			confirm = typeof parsed.confirm === "string" ? parsed.confirm : "";
+		} catch {
+			return json({ error: "Invalid JSON" }, 400);
+		}
+		if (confirm !== "CLEAR") {
+			return json({ error: "Confirmation required" }, 400);
+		}
+		try {
+			const deleted = await clearAccessEvents(db);
+			emitObsLog("warn", "admin.events.cleared", { route: url.pathname, method: "POST", status: 200, country: reqCountry(req), reason: `deleted=${deleted}` });
+			return json({ ok: true, deleted });
+		} catch (e) {
+			emitObsLog("error", "admin.error", { route: url.pathname, method: "POST", status: 500, country: reqCountry(req), reason: (e as Error)?.message ?? "clear_failed" });
+			return json({ error: "Failed to clear access logs" }, 500);
+		}
 	}
 
 	// Enforce Factor 2 across every admin data route whenever ADMIN_TOTP_SECRET is configured.

@@ -105,6 +105,11 @@ input:focus,select:focus{outline:none;border-color:var(--accent)}
 .ctry-row{display:grid;grid-template-columns:34px 1fr 48px;align-items:center;gap:8px;font-size:12px}
 .ctry-track{height:8px;border-radius:999px;background:var(--bg);overflow:hidden;border:1px solid var(--line)}
 .ctry-fill{height:100%;background:var(--accent);border-radius:999px}
+.btn-danger{border-color:color-mix(in srgb,var(--err) 45%,transparent);color:var(--err)}
+.btn-danger:hover{background:var(--err-bg);border-color:var(--err)}
+.modal-bg{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:16px;background:color-mix(in srgb,var(--bg) 72%,transparent);backdrop-filter:blur(4px)}
+.modal-bg.hidden{display:none}
+.modal{width:100%;max-width:420px;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:0 24px 60px rgba(0,0,0,.45)}
 .banner{margin-bottom:14px;padding:10px 14px;border-radius:10px;font-size:12.5px;border:1px solid var(--warn-line);background:var(--warn-bg);color:var(--warn)}
 .banner-err{border-color:var(--err-line);background:var(--err-bg);color:var(--err)}
 .section{margin-top:18px}
@@ -211,7 +216,10 @@ function twoFaGateHtml(adminEmail: string, nonce: string): string {
 function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean): string {
 	const twoFaBadge = twoFaEnabled
 		? `<span class="badge badge-ok" title="Protected by Google OAuth + TOTP 2FA">2FA active</span>`
-		: `<span class="badge badge-warn" title="Set Worker secret ADMIN_TOTP_SECRET to enable TOTP 2FA">2FA off</span>`;
+		: `<span class="badge badge-warn" title="Set a non-empty Base32 ADMIN_TOTP_SECRET Worker secret to enable TOTP 2FA">2FA off</span>`;
+	const twoFaNotice = twoFaEnabled
+		? ""
+		: `<div class="banner" role="status"><strong>2FA is currently inactive.</strong> If you already created <code>ADMIN_TOTP_SECRET</code>, its uploaded value may be empty — run <code>node scripts/gen-totp.mjs</code> and re-upload it non-interactively via Wrangler to enforce 6-digit authenticator verification.</div>`;
 	const lockBtn = twoFaEnabled
 		? `<button id="btn-lock" type="button" class="btn">Lock 2FA</button>`
 		: "";
@@ -223,7 +231,7 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 	<div class="brand">
 		<span class="logo">uk</span>
 		<h1>unkernel Admin</h1>
-		<span class="badge badge-ro">Read-only D1</span>
+		<span class="badge badge-ro">Admin · D1</span>
 		${twoFaBadge}
 	</div>
 	<div class="row">
@@ -235,6 +243,7 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 	</div>
 </header>
 
+${twoFaNotice}
 <div id="banner" class="banner hidden" role="status"></div>
 
 <section class="kpis" aria-label="Access summary">
@@ -276,7 +285,7 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 			</div>
 		</div>
 		<div id="hourly-chart" class="chart-wrap" aria-label="Hourly access chart"></div>
-		<div class="chart-axis"><span id="ax-start">-</span><span>Now</span></div>
+		<div class="chart-axis"><span id="ax-start">24h ago</span><span>12h ago</span><span>Now</span></div>
 	</div>
 	<div class="card">
 		<div class="row" style="justify-content:space-between">
@@ -330,11 +339,14 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 				<button id="clear-user-filter" type="button" class="btn" style="padding:1px 6px;font-size:11px">Clear</button>
 			</span>
 		</div>
-		<div class="pills" role="group" aria-label="Filter event type">
-			<button type="button" class="pill on" data-ev="">All</button>
-			<button type="button" class="pill" data-ev="sign_in">Sign in</button>
-			<button type="button" class="pill" data-ev="sign_out">Sign out</button>
-			<button type="button" class="pill" data-ev="token_refresh">Refresh</button>
+		<div class="row">
+			<div class="pills" role="group" aria-label="Filter event type">
+				<button type="button" class="pill on" data-ev="">All</button>
+				<button type="button" class="pill" data-ev="sign_in">Sign in</button>
+				<button type="button" class="pill" data-ev="sign_out">Sign out</button>
+				<button type="button" class="pill" data-ev="token_refresh">Refresh</button>
+			</div>
+			<button id="btn-clear-logs" type="button" class="btn btn-danger">Clear logs</button>
 		</div>
 	</div>
 	<div class="tbl-wrap">
@@ -386,8 +398,22 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 	<p class="faint" style="margin:8px 0 0"><strong>Never stored in D1:</strong> raw IP addresses, passwords, Google access/refresh tokens, TOTP secrets, Drive backup files, or anything inside a user&apos;s Linux VM.</p>
 </details>
 
+<div id="clear-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="clear-modal-title">
+	<div class="modal">
+		<h2 id="clear-modal-title" style="font-size:15px">Clear all access event logs?</h2>
+		<p class="muted" style="margin:8px 0 14px;font-size:12.5px">
+			This permanently deletes all rows from <code>access_events</code> (<span id="clear-count">0</span> matching logs shown).
+			User summary rows in <code>users</code> are kept. This cannot be undone.
+		</p>
+		<div class="row" style="justify-content:flex-end">
+			<button id="clear-cancel" type="button" class="btn">Cancel</button>
+			<button id="clear-confirm" type="button" class="btn btn-danger">Delete all event logs</button>
+		</div>
+	</div>
+</div>
+
 <footer>
-	Read-only SELECT queries only on /api/admin/{overview,users,events}. Click any user row to filter their events. Client IPs are HMAC-SHA256 hashed.
+	GET /api/admin/{overview,users,events} are strictly SELECT-only. Click any user row to filter their events. Client IPs are HMAC-SHA256 hashed.
 </footer>
 </div>
 
@@ -427,7 +453,7 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 	function fmtRel(ms, nowMs) {
 		if (!ms) return "-";
 		var diff = Math.max(0, Math.floor((nowMs - ms) / 1000));
-		if (diff < 45) return "Just now";
+		if (diff < 60) return "Just now";
 		if (diff < 3600) return Math.floor(diff / 60) + "m ago";
 		if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
 		return Math.floor(diff / 86400) + "d ago";
@@ -513,7 +539,7 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 			if (tot > maxTotal) maxTotal = tot;
 		});
 		var first = new Date(buckets[0].hourMs);
-		axStart.textContent = first.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+		axStart.textContent = "24h ago (" + first.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + ")";
 		buckets.forEach(function (b) {
 			var d = new Date(b.hourMs);
 			var label = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -712,6 +738,7 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 		var start = data.total === 0 ? 0 : data.offset + 1;
 		var end = Math.min(data.total, data.offset + (data.events ? data.events.length : 0));
 		document.getElementById("events-info").textContent = start + "–" + end + " of " + data.total;
+		document.getElementById("clear-count").textContent = String(data.total);
 		document.getElementById("events-prev").disabled = data.offset <= 0;
 		document.getElementById("events-next").disabled = data.offset + data.limit >= data.total;
 	}
@@ -791,6 +818,38 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 		});
 	}
 
+	var clearModal = document.getElementById("clear-modal");
+	var clearBtn = document.getElementById("btn-clear-logs");
+	var clearCancel = document.getElementById("clear-cancel");
+	var clearConfirm = document.getElementById("clear-confirm");
+	clearBtn.addEventListener("click", function () { clearModal.className = "modal-bg"; });
+	clearCancel.addEventListener("click", function () { clearModal.className = "modal-bg hidden"; });
+	clearModal.addEventListener("click", function (ev) { if (ev.target === clearModal) clearModal.className = "modal-bg hidden"; });
+	clearConfirm.addEventListener("click", async function () {
+		clearConfirm.disabled = true;
+		try {
+			var res = await fetch("/api/admin/events/clear", {
+				method: "POST",
+				credentials: "same-origin",
+				cache: "no-store",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ confirm: "CLEAR" }),
+			});
+			var body = await res.json().catch(function () { return {}; });
+			if (res.status === 403 && body.code === "2fa_required") { location.reload(); return; }
+			if (!res.ok) throw new Error(body.error || ("Clear failed (" + res.status + ")"));
+			clearModal.className = "modal-bg hidden";
+			state.eventOffset = 0;
+			await reloadAll();
+			setBanner("Cleared " + (body.deleted ?? 0) + " access event log(s).", false);
+		} catch (e) {
+			clearModal.className = "modal-bg hidden";
+			setBanner(e.message || String(e), true);
+		} finally {
+			clearConfirm.disabled = false;
+		}
+	});
+
 	reloadAll();
 })();
 </script>
@@ -812,8 +871,8 @@ export async function handleAdminPage(
 	if (!env) {
 		return htmlResponse(
 			gateHtml(
-				"OAuth not configured",
-				"Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, SESSION_COOKIE_SECRET, and ADMIN_EMAILS before opening /admin.",
+				"Not configured",
+				"Authentication is not configured on this server.",
 				`<a class="btn" href="/">Back to unkernel</a>`,
 			),
 			503,
@@ -823,8 +882,8 @@ export async function handleAdminPage(
 	if (adminEmails.size === 0) {
 		return htmlResponse(
 			gateHtml(
-				"ADMIN_EMAILS not set",
-				"For safety, /admin stays closed until ADMIN_EMAILS lists at least one verified Google email address.",
+				"Admin access disabled",
+				"Admin access is not configured on this server.",
 				`<a class="btn" href="/">Back to unkernel</a>`,
 			),
 			403,
@@ -849,7 +908,7 @@ export async function handleAdminPage(
 		return htmlResponse(
 			gateHtml(
 				"Access denied",
-				"This Google account is not listed in ADMIN_EMAILS (or its email is unverified).",
+				"This Google account is not authorized to access /admin.",
 				`<a class="btn" href="/">Back to unkernel</a>`,
 			),
 			403,
@@ -861,7 +920,7 @@ export async function handleAdminPage(
 			return htmlResponse(
 				gateHtml(
 					"2FA secret invalid",
-					"ADMIN_TOTP_SECRET is set but is not valid Base32 (minimum 16 characters). Fix the secret in Cloudflare Worker settings.",
+					"2FA configuration is invalid. Contact the site administrator.",
 					`<a class="btn" href="/">Back to unkernel</a>`,
 				),
 				503,

@@ -215,6 +215,12 @@ export async function recordAccessEvent(db: D1DatabaseLike, input: RecordAccessE
 	}
 }
 
+/** Delete all rows from access_events (keeps user summaries intact). */
+export async function clearAccessEvents(db: D1DatabaseLike): Promise<number> {
+	const res = await db.prepare(`DELETE FROM access_events`).run();
+	return Number(res.meta?.changes ?? 0);
+}
+
 /** Upsert a tab presence heartbeat and optionally prune stale rows (>1 h). */
 export async function recordPresenceHeartbeat(
 	db: D1DatabaseLike,

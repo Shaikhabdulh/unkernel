@@ -380,7 +380,7 @@ test("handleAdminPage gates access, escapes HTML, and ships nonce CSP without in
 	assert.equal(okRes.headers.get("x-frame-options"), "DENY");
 	assert.match(okRes.headers.get("content-security-policy") ?? "", /script-src 'nonce-[A-Za-z0-9_-]+'/);
 	const html = await okRes.text();
-	assert.match(html, /Read-only/i);
+	assert.match(html, /SELECT-only/i);
 	assert.ok(!html.includes("<img src=x onerror=alert(1)>"));
 	assert.ok(!html.includes("innerHTML"));
 });
@@ -598,6 +598,44 @@ test("admin 2FA gates /admin and /api/admin, resists CSRF/replays, locks after 5
 		);
 		assert.equal(lockRes.status, 200);
 		assert.match(lockRes.headers.getSetCookie().join(";"), /kw_admin_2fa=;.*Max-Age=0/);
+
+		// Confirm clear-logs requires same-origin, confirm="CLEAR", and 2FA when enabled, and preserves users
+		const noConfirm = await handleAdminApi(
+			new Request("https://example.test/api/admin/events/clear", {
+				method: "POST",
+				headers: { cookie: `${adminCookie}; ${twoFaCookie}`, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({}),
+			}),
+			authEnv, admins, db, now, totp,
+		);
+		assert.equal(noConfirm.status, 400);
+
+		const clearNo2fa = await handleAdminApi(
+			new Request("https://example.test/api/admin/events/clear", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ confirm: "CLEAR" }),
+			}),
+			authEnv, admins, db, now, totp,
+		);
+		assert.equal(clearNo2fa.status, 403);
+
+		await recordAccessEvent(db, {
+			sub: userSession.sub, email: userSession.email, name: userSession.name,
+			event: "sign_in", at: now, country: "IN", ipHash: "1111222233334444", userAgent: "Chrome/159",
+		});
+		const cleared = await handleAdminApi(
+			new Request("https://example.test/api/admin/events/clear", {
+				method: "POST",
+				headers: { cookie: `${adminCookie}; ${twoFaCookie}`, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ confirm: "CLEAR" }),
+			}),
+			authEnv, admins, db, now, totp,
+		);
+		assert.equal(cleared.status, 200);
+		assert.equal((await cleared.json() as { deleted: number }).deleted, 1);
+		assert.equal((raw.prepare("SELECT COUNT(*) AS n FROM access_events").get() as { n: number }).n, 0);
+		assert.equal((raw.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n, 1);
 
 		// 4 more bad codes (1 replay already counted = 5 total) trigger 429 lockout
 		const futureStepCode = await totpAtStep(totp.key!, Math.floor((now + 60_000) / 1000 / 30));
