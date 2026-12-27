@@ -103,9 +103,22 @@ export function SessionProfiles() {
 	}, []);
 
 	useEffect(() => {
-		void refreshProfiles();
+		let stopped = false;
+		let unsub: (() => void) | undefined;
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		const attach = () => {
+			if (stopped) return;
+			if (KW.profiles) void refreshProfiles();
+			if (KW.driveAutoSave && !unsub) unsub = KW.driveAutoSave.subscribe(setAutoSave);
+			if (!KW.profiles || !KW.driveAutoSave) timer = setTimeout(attach, 150);
+		};
+		attach();
 		void refreshDrive();
-		return KW.driveAutoSave?.subscribe(setAutoSave);
+		return () => {
+			stopped = true;
+			if (timer !== null) clearTimeout(timer);
+			unsub?.();
+		};
 	}, [refreshProfiles, refreshDrive]);
 
 	const switchProfile = async (id: string) => {
