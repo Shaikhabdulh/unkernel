@@ -3,6 +3,7 @@
 // Same-origin GitHub release asset proxy (/release/<tag>/<file>) with HTTP
 // Range forwarding and CORP: same-origin headers, replacing mirror.unkernel.dev
 // on origins it does not allow (e.g. *.workers.dev).
+import { emitObsLog, reqCountry } from "./obs-log.ts";
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
@@ -78,7 +79,11 @@ export async function handleReleaseProxy(
 			redirect: "follow",
 		});
 	} catch {
+		emitObsLog("error", "proxy.upstream_error", { route: "/release", method: req.method, status: 502, country: reqCountry(req), reason: "github_fetch_failed" });
 		return errorRes(502, "Failed to reach GitHub release asset");
+	}
+	if (upstream.status >= 500) {
+		emitObsLog("error", "proxy.upstream_error", { route: "/release", method: req.method, status: upstream.status, country: reqCountry(req), reason: "github_5xx" });
 	}
 
 	const resHeaders = new Headers({

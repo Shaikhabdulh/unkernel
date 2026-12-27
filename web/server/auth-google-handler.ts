@@ -3,6 +3,7 @@
 // Pure Request -> Response handler for Google OAuth 2.0 + PKCE (wrapped by
 // server/auth-google.ts for Nitro; imported directly by unit tests).
 import { extractRequestMeta, recordAccessEvent, type AccessEventType, type D1DatabaseLike } from "./access-db.ts";
+import { emitObsLog, reqCountry } from "./obs-log.ts";
 import {
 	createPkcePair, createState, formatSetCookie, parseCookies,
 	safeReturnTo, sealCookie, unsealCookie, type AuthEnv, type AuthSession, type AuthUser, type OAuthTx,
@@ -56,8 +57,14 @@ async function tryLogAccess(
 			ipHash: meta.ipHash,
 			userAgent: meta.userAgent,
 		});
-	} catch {
+	} catch (e) {
 		// Audit logging must never break login, token refresh, or logout.
+		emitObsLog("error", "auth.d1_error", {
+			route: "/api/auth/google",
+			method: req.method,
+			country: reqCountry(req),
+			reason: (e as Error)?.message ?? "d1_write_failed",
+		});
 	}
 }
 
@@ -105,11 +112,15 @@ export async function handleGoogleAuth(
 
 	if (route === "/callback" && req.method === "GET") {
 		const err = url.searchParams.get("error");
-		if (err) return redirect(`/?auth_error=${encodeURIComponent(err)}`, [clearTx]);
+		if (err) {
+			emitObsLog("warn", "auth.login.denied", { route: "/api/auth/google/callback", method: "GET", status: 302, country: reqCountry(req), reason: "provider_error" });
+			return redirect(`/?auth_error=${encodeURIComponent(err)}`, [clearTx]);
+		}
 		const code = url.searchParams.get("code");
 		const state = url.searchParams.get("state");
 		const tx = await unsealCookie<OAuthTx>(cookies[TX_COOKIE], env.cookieSecret);
 		if (!code || !state || !tx || tx.state !== state || Date.now() - tx.iat > TX_MAX_AGE_S * 1000) {
+			emitObsLog("warn", "auth.login.denied", { route: "/api/auth/google/callback", method: "GET", status: 400, country: reqCountry(req), reason: "invalid_state" });
 			return json({ error: "Invalid or expired OAuth state" }, 400, [clearTx]);
 		}
 		const tokenRes = await fetchImpl("https://oauth2.googleapis.com/token", {
@@ -124,20 +135,32 @@ export async function handleGoogleAuth(
 				code_verifier: tx.verifier,
 			}).toString(),
 		});
-		if (!tokenRes.ok) return redirect("/?auth_error=token_exchange_failed", [clearTx]);
+		if (!tokenRes.ok) {
+			emitObsLog("warn", "auth.login.denied", { route: "/api/auth/google/callback", method: "GET", status: tokenRes.status, country: reqCountry(req), reason: "token_exchange_failed" });
+			return redirect("/?auth_error=token_exchange_failed", [clearTx]);
+		}
 		const tok = await tokenRes.json() as { access_token?: string; refresh_token?: string };
 		if (!tok.access_token) return redirect("/?auth_error=missing_access_token", [clearTx]);
 		const infoRes = await fetchImpl("https://openidconnect.googleapis.com/v1/userinfo", {
 			headers: { authorization: `Bearer ${tok.access_token}` },
 		});
-		if (!infoRes.ok) return redirect("/?auth_error=userinfo_failed", [clearTx]);
+		if (!infoRes.ok) {
+			emitObsLog("warn", "auth.login.denied", { route: "/api/auth/google/callback", method: "GET", status: infoRes.status, country: reqCountry(req), reason: "userinfo_failed" });
+			return redirect("/?auth_error=userinfo_failed", [clearTx]);
+		}
 		const info = await infoRes.json() as { sub?: string; email?: string; email_verified?: boolean; name?: string; picture?: string };
 		if (!info.sub || !info.email) return redirect("/?auth_error=invalid_userinfo", [clearTx]);
-		if (info.email_verified === false) return redirect("/?auth_error=email_not_verified", [clearTx]);
+		if (info.email_verified === false) {
+			emitObsLog("warn", "auth.login.denied", { route: "/api/auth/google/callback", method: "GET", status: 302, country: reqCountry(req), reason: "email_not_verified" });
+			return redirect("/?auth_error=email_not_verified", [clearTx]);
+		}
 		const existing = await unsealCookie<AuthSession>(cookies[AUTH_COOKIE], env.cookieSecret);
 		// Only reuse an existing refresh token when it belongs to the exact same Google account (sub).
 		const refreshToken = tok.refresh_token || (existing && existing.sub === info.sub ? existing.refreshToken : undefined);
-		if (!refreshToken) return redirect("/?auth_error=no_refresh_token", [clearTx]);
+		if (!refreshToken) {
+			emitObsLog("warn", "auth.login.denied", { route: "/api/auth/google/callback", method: "GET", status: 302, country: reqCountry(req), reason: "no_refresh_token" });
+			return redirect("/?auth_error=no_refresh_token", [clearTx]);
+		}
 		const session: AuthSession = {
 			refreshToken,
 			sub: info.sub,
@@ -149,12 +172,16 @@ export async function handleGoogleAuth(
 		};
 		const authCookie = formatSetCookie(AUTH_COOKIE, await sealCookie(session, env.cookieSecret), { maxAge: AUTH_MAX_AGE_S, secure });
 		await tryLogAccess(db, req, env.cookieSecret, session, "sign_in");
+		emitObsLog("info", "auth.login.ok", { route: "/api/auth/google/callback", method: "GET", status: 302, country: reqCountry(req) });
 		return redirect(safeReturnTo(tx.returnTo), [clearTx, authCookie]);
 	}
 
 	if (route === "/token" && req.method === "POST") {
 		const session = await unsealCookie<AuthSession>(cookies[AUTH_COOKIE], env.cookieSecret);
-		if (!session?.refreshToken) return json({ error: "Not signed in" }, 401, [clearAuth]);
+		if (!session?.refreshToken) {
+			emitObsLog("warn", "auth.token.denied", { route: "/api/auth/google/token", method: "POST", status: 401, country: reqCountry(req), reason: "invalid_cookie" });
+			return json({ error: "Not signed in" }, 401, [clearAuth]);
+		}
 		const res = await fetchImpl("https://oauth2.googleapis.com/token", {
 			method: "POST",
 			headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -167,6 +194,7 @@ export async function handleGoogleAuth(
 		});
 		if (!res.ok) {
 			const invalid = res.status === 400 || res.status === 401;
+			emitObsLog(invalid ? "warn" : "error", "auth.token.denied", { route: "/api/auth/google/token", method: "POST", status: res.status, country: reqCountry(req), reason: invalid ? "google_invalid_grant" : "google_upstream_error" });
 			return json({ error: invalid ? "Session expired; sign in again" : "Token refresh failed" }, invalid ? 401 : 502, invalid ? [clearAuth] : []);
 		}
 		const body = await res.json() as { access_token?: string; expires_in?: number };
@@ -179,6 +207,7 @@ export async function handleGoogleAuth(
 		const session = await unsealCookie<AuthSession>(cookies[AUTH_COOKIE], env.cookieSecret);
 		if (session?.refreshToken) {
 			await tryLogAccess(db, req, env.cookieSecret, session, "sign_out");
+			emitObsLog("info", "auth.logout", { route: "/api/auth/google/logout", method: "POST", status: 200, country: reqCountry(req) });
 			await fetchImpl("https://oauth2.googleapis.com/revoke", {
 				method: "POST",
 				headers: { "content-type": "application/x-www-form-urlencoded" },

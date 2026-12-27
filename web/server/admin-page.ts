@@ -4,6 +4,7 @@
 // DOM textContent rendering so untrusted user names/emails can never run script.
 import { isAdminSession } from "./access-db.ts";
 import { parseCookies, unsealCookie, type AuthEnv, type AuthSession } from "./auth-crypto.ts";
+import { emitObsLog, reqCountry } from "./obs-log.ts";
 
 const AUTH_COOKIE = "kw_auth";
 
@@ -464,6 +465,7 @@ export async function handleAdminPage(
 		);
 	}
 	if (!isAdminSession(session, adminEmails)) {
+		emitObsLog("warn", "admin.page_denied", { route: "/admin", method: req.method, status: 403, country: reqCountry(req), reason: "not_admin" });
 		return htmlResponse(
 			gateHtml(
 				"Access denied",

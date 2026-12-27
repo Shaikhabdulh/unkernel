@@ -7,6 +7,7 @@ import {
 	queryAdminOverview, queryAdminUsers, type AccessEventType, type D1DatabaseLike,
 } from "./access-db.ts";
 import { parseCookies, unsealCookie, type AuthEnv, type AuthSession } from "./auth-crypto.ts";
+import { emitObsLog, reqCountry } from "./obs-log.ts";
 
 const AUTH_COOKIE = "kw_auth";
 
@@ -39,7 +40,9 @@ export async function handleAdminApi(
 	db: D1DatabaseLike | null,
 	now: number = Date.now(),
 ): Promise<Response> {
+	const url = new URL(req.url);
 	if (req.method !== "GET") {
+		emitObsLog("warn", "admin.denied", { route: url.pathname, method: req.method, status: 405, country: reqCountry(req), reason: "method_not_allowed" });
 		return json({ error: "Read-only admin API accepts GET only" }, 405, { allow: "GET" });
 	}
 	if (!env) {
@@ -48,16 +51,18 @@ export async function handleAdminApi(
 	const cookies = parseCookies(req.headers.get("cookie"));
 	const session = await unsealCookie<AuthSession>(cookies[AUTH_COOKIE], env.cookieSecret);
 	if (!session?.refreshToken) {
+		emitObsLog("warn", "admin.denied", { route: url.pathname, method: "GET", status: 401, country: reqCountry(req), reason: "unsigned" });
 		return json({ error: "Sign in required" }, 401);
 	}
 	if (adminEmails.size === 0) {
+		emitObsLog("warn", "admin.denied", { route: url.pathname, method: "GET", status: 403, country: reqCountry(req), reason: "admin_emails_unset" });
 		return json({ error: "ADMIN_EMAILS is not configured on this server" }, 403);
 	}
 	if (!isAdminSession(session, adminEmails)) {
+		emitObsLog("warn", "admin.denied", { route: url.pathname, method: "GET", status: 403, country: reqCountry(req), reason: "not_admin" });
 		return json({ error: "Forbidden" }, 403);
 	}
 
-	const url = new URL(req.url);
 	const route = url.pathname.replace(/^\/api\/admin/, "").replace(/\/+$/, "") || "/";
 
 	try {
@@ -102,6 +107,7 @@ export async function handleAdminApi(
 			}));
 		}
 	} catch (e) {
+		emitObsLog("error", "admin.error", { route: url.pathname, method: "GET", status: 500, country: reqCountry(req), reason: (e as Error)?.message ?? "query_failed" });
 		return json({ error: `Failed to query access log: ${(e as Error)?.message ?? String(e)}` }, 500);
 	}
 

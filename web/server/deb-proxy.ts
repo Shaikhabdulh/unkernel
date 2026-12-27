@@ -3,6 +3,7 @@
 // Same-origin Debian apt proxy (/deb/debian/** and /deb/debian-security/** ->
 // https://deb.debian.org/**) so apt works on origins rejected by mirror.unkernel.dev
 // (such as *.workers.dev) without exposing an open proxy.
+import { emitObsLog, reqCountry } from "./obs-log.ts";
 
 const ALLOWED_PREFIXES = ["debian/", "debian-security/"] as const;
 const FORWARD_REQ_HEADERS = ["range", "if-range", "if-none-match", "if-modified-since"] as const;
@@ -69,7 +70,11 @@ export async function handleDebProxy(
 			redirect: "follow",
 		});
 	} catch {
+		emitObsLog("error", "proxy.upstream_error", { route: "/deb", method: req.method, status: 502, country: reqCountry(req), reason: "debian_fetch_failed" });
 		return errorRes(502, "Failed to reach deb.debian.org");
+	}
+	if (upstream.status >= 500) {
+		emitObsLog("error", "proxy.upstream_error", { route: "/deb", method: req.method, status: upstream.status, country: reqCountry(req), reason: "debian_5xx" });
 	}
 
 	const resHeaders = new Headers({
