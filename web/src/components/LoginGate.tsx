@@ -72,7 +72,7 @@ export function LoginGate({ status, backups, loadingBackups, error, onSignIn, on
 					<div className="flex flex-col gap-4">
 						<div className="flex items-center gap-3 rounded-lg border border-line bg-bg/50 px-3 py-2.5">
 							{user.picture && (
-								<img src={user.picture} alt="" referrerPolicy="no-referrer" className="h-9 w-9 rounded-full object-cover" />
+								<img src={user.picture} alt="" crossOrigin="anonymous" referrerPolicy="no-referrer" className="h-9 w-9 rounded-full object-cover" />
 							)}
 							<div className="min-w-0 flex-1">
 								<div className="truncate text-[13px] font-medium text-fg">{user.name}</div>
