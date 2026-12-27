@@ -23,23 +23,24 @@ function fakeStorage(initial: Record<string, string> = {}) {
 test("driveAutoSaveKeyForProfile keeps default key clean and isolates profiles", () => {
 	assert.equal(driveAutoSaveKeyForProfile("default"), "kw.driveAutoSave");
 	assert.equal(driveAutoSaveKeyForProfile("abc12345"), "kw.p.abc12345.driveAutoSave");
-	assert.deepEqual([...DRIVE_AUTOSAVE_OPTIONS], [0, 5, 15, 30, 60]);
+	assert.deepEqual([...DRIVE_AUTOSAVE_OPTIONS], [0, 15]);
 });
 
 test("normalize/load/save Drive auto-save interval validates allowed options", () => {
 	assert.equal(normalizeDriveAutoSaveMinutes(null), 0);
 	assert.equal(normalizeDriveAutoSaveMinutes("15"), 15);
-	assert.equal(normalizeDriveAutoSaveMinutes("7"), 0);
-	assert.equal(normalizeDriveAutoSaveMinutes(30), 30);
+	assert.equal(normalizeDriveAutoSaveMinutes("5"), 0);
+	assert.equal(normalizeDriveAutoSaveMinutes(30), 0);
 
 	const s = fakeStorage();
 	assert.equal(loadDriveAutoSaveMinutes("default", s), 0);
 	assert.equal(saveDriveAutoSaveMinutes("default", 15, s), true);
 	assert.equal(loadDriveAutoSaveMinutes("default", s), 15);
 	assert.equal(loadDriveAutoSaveMinutes("abc12345", s), 0);
-	assert.equal(saveDriveAutoSaveMinutes("abc12345", 60, s), true);
-	assert.equal(loadDriveAutoSaveMinutes("abc12345", s), 60);
-	assert.equal(loadDriveAutoSaveMinutes("default", s), 15);
+	assert.equal(saveDriveAutoSaveMinutes("abc12345", 15, s), true);
+	assert.equal(loadDriveAutoSaveMinutes("abc12345", s), 15);
+	assert.equal(saveDriveAutoSaveMinutes("default", 0, s), true);
+	assert.equal(loadDriveAutoSaveMinutes("default", s), 0);
 });
 
 test("sha256Hex hashes bytes deterministically and changes on mutation", async () => {

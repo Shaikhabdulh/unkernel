@@ -4,7 +4,7 @@
 // Zero DOM/virtual imports so Node's test runner imports this directly.
 import { DEFAULT_PROFILE_ID } from "./profiles.ts";
 
-export const DRIVE_AUTOSAVE_OPTIONS = [0, 5, 15, 30, 60] as const;
+export const DRIVE_AUTOSAVE_OPTIONS = [0, 15] as const;
 export type DriveAutoSaveMinutes = (typeof DRIVE_AUTOSAVE_OPTIONS)[number];
 
 export interface DriveAutoSaveStatus {
