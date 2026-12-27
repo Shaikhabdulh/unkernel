@@ -7,7 +7,7 @@ import { encodeKwProfile } from "../archive.ts";
 import { fetchAuthStatus, getAccessToken, logoutGoogle, startGoogleLogin } from "../auth-client.ts";
 import { allowLeave } from "../autosuspend.ts";
 import { GoogleDriveBackupClient, type DriveBackupSummary } from "../drive-backup.ts";
-import { DRIVE_AUTOSAVE_OPTIONS, normalizeDriveAutoSaveMinutes, type DriveAutoSaveStatus } from "../drive-autosave.ts";
+import { DRIVE_AUTOSAVE_OPTIONS, type DriveAutoSaveStatus } from "../drive-autosave.ts";
 import { KW } from "../kw.ts";
 import { DEFAULT_PROFILE_ID, type ProfileRecord } from "../profiles.ts";
 import { H3 } from "./AppShell.tsx";
@@ -396,17 +396,29 @@ export function SessionProfiles() {
 
 						<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line px-3 py-2 text-[12px]">
 							<div className="flex flex-wrap items-center gap-2">
-								<label htmlFor="drive-autosave-select" className="text-muted">Auto-save</label>
-								<select
-									id="drive-autosave-select"
-									className="field h-7 px-2 text-[12px]"
-									value={autoSave.minutes}
-									onChange={(e) => KW.driveAutoSave?.setMinutes(normalizeDriveAutoSaveMinutes(e.currentTarget.value))}
-								>
-									{DRIVE_AUTOSAVE_OPTIONS.map((m) => (
-										<option key={m} value={m}>{m === 0 ? "Off (manual only)" : `Every ${m} min`}</option>
-									))}
-								</select>
+								<span id="drive-autosave-label" className="text-muted">Auto-save</span>
+								<div role="radiogroup" aria-labelledby="drive-autosave-label" className="flex flex-wrap items-center gap-1 select-none">
+									{DRIVE_AUTOSAVE_OPTIONS.map((m) => {
+										const active = autoSave.minutes === m;
+										return (
+											<button
+												key={m}
+												type="button"
+												role="radio"
+												aria-checked={active}
+												id={`drive-autosave-${m}`}
+												className={`rounded-md border px-2 py-0.5 text-[11.5px] font-medium transition-colors cursor-pointer ${
+													active
+														? "border-accent/60 bg-accent/15 text-accent"
+														: "border-line bg-bg/40 text-muted hover:border-ink/25 hover:text-fg"
+												}`}
+												onClick={() => KW.driveAutoSave?.setMinutes(m)}
+											>
+												{m === 0 ? "Off" : `${m}m`}
+											</button>
+										);
+									})}
+								</div>
 								<span className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${badge.cls}`}>{badge.label}</span>
 							</div>
 							<div className="text-[11px] text-faint">
