@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchAuthStatus, getAccessToken, logoutGoogle, startGoogleLogin } from "../auth-client.ts";
 import { allowLeave } from "../autosuspend.ts";
 import { GoogleDriveBackupClient, type DriveBackupSummary } from "../drive-backup.ts";
+import { DRIVE_AUTOSAVE_OPTIONS, normalizeDriveAutoSaveMinutes, type DriveAutoSaveStatus } from "../drive-autosave.ts";
 import { KW } from "../kw.ts";
 import { DEFAULT_PROFILE_ID, type ProfileRecord } from "../profiles.ts";
 import { H3 } from "./AppShell.tsx";
@@ -37,6 +38,14 @@ export function SessionProfiles() {
 	const [backups, setBackups] = useState<DriveBackupSummary[]>([]);
 	const [authConfigured, setAuthConfigured] = useState<boolean>(Boolean(KW.authConfigured));
 	const [userEmail, setUserEmail] = useState<string | null>(KW.authUser?.email ?? null);
+	const [autoSave, setAutoSave] = useState<DriveAutoSaveStatus>(() => KW.driveAutoSave?.getStatus() ?? {
+		minutes: 0,
+		state: "off",
+		lastSavedAt: null,
+		lastCheckedAt: null,
+		nextRunAt: null,
+		message: null,
+	});
 	const fileRef = useRef<HTMLInputElement>(null);
 
 	const refreshProfiles = useCallback(async () => {
@@ -67,6 +76,7 @@ export function SessionProfiles() {
 	useEffect(() => {
 		void refreshProfiles();
 		void refreshDrive();
+		return KW.driveAutoSave?.subscribe(setAutoSave);
 	}, [refreshProfiles, refreshDrive]);
 
 	const switchProfile = async (id: string) => {
@@ -307,6 +317,39 @@ export function SessionProfiles() {
 							<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void saveToDrive()}>Save to Drive</button>
 							<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void refreshDrive()}>Refresh</button>
 							<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void signOut()}>Sign out</button>
+						</div>
+						<div className="flex flex-wrap items-center gap-2 text-[12px]">
+							<label htmlFor="drive-autosave-select" className="text-muted">Auto-save interval (this profile)</label>
+							<select
+								id="drive-autosave-select"
+								className="field h-7 px-2 text-[12px]"
+								value={autoSave.minutes}
+								onChange={(e) => KW.driveAutoSave?.setMinutes(normalizeDriveAutoSaveMinutes(e.currentTarget.value))}
+							>
+								{DRIVE_AUTOSAVE_OPTIONS.map((m) => (
+									<option key={m} value={m}>{m === 0 ? "Off (manual only)" : `Every ${m} min`}</option>
+								))}
+							</select>
+							{autoSave.lastSavedAt && (
+								<span className="text-[11px] text-faint">Last saved: {new Date(autoSave.lastSavedAt).toLocaleTimeString()}</span>
+							)}
+						</div>
+						{autoSave.message && (
+							<p className="text-[11.5px] text-muted">{autoSave.message}</p>
+						)}
+						<div className="rounded-md border border-line bg-bg/40 px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+							<p className="font-medium text-fg">Where backups live &amp; how limits work</p>
+							<ul className="mt-1 list-disc space-y-1 pl-4">
+								<li>
+									<strong>Hidden Drive folder:</strong> saved in your private Google Drive App Data folder (<code>drive.appdata</code>), so they will not appear in <em>My Drive</em> and unkernel cannot read your personal files. View or delete them in <strong>Google Drive → Settings (⚙) → Manage apps → unkernel</strong>.
+								</li>
+								<li>
+									<strong>Storage &amp; quota:</strong> storage uses <strong>your own Google Drive quota</strong> (1 backup copy per profile; older copies are replaced). Auto-save uploads disk-only (<code>.kwsparse.gz</code>) without pausing Linux and uses <strong>0 API calls</strong> when nothing changed. Direct Google Drive API v3 has no hard daily request cap — it uses per-minute quota units (shared across app users, with a separate per-user cap). <strong>Every 15–30 min</strong> is recommended; if rate-limited or offline, auto-save pauses and retries automatically.
+								</li>
+								<li>
+									<strong>Before closing:</strong> changes made after the last auto-save stay safely in this browser&apos;s local OPFS disk until the next save.
+								</li>
+							</ul>
 						</div>
 						{backups.length > 0 && (
 							<ul className="flex flex-col gap-1.5">

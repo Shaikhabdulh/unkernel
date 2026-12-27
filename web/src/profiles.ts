@@ -30,7 +30,7 @@ export interface ProfileRegistry {
 }
 
 const PROFILE_ID_RE = /^[a-z0-9]{8,16}$/;
-const SCOPED_KEY_RE = /^kw\.p\.[a-z0-9]{8,16}\.(settings|tailscale)$/;
+const SCOPED_KEY_RE = /^kw\.p\.[a-z0-9]{8,16}\.(settings|tailscale|driveAutoSave)$/;
 
 export const isValidProfileId = (id: string): boolean => id === DEFAULT_PROFILE_ID || PROFILE_ID_RE.test(id);
 
@@ -156,6 +156,7 @@ export function deleteProfileLocalKeys(id: string, storage: Pick<Storage, "remov
 	try {
 		storage.removeItem(settingsKeyForProfile(id));
 		storage.removeItem(tailscaleKeyForProfile(id));
+		storage.removeItem(`kw.p.${id}.driveAutoSave`);
 	} catch {
 		/* storage refused */
 	}

@@ -50,7 +50,11 @@ import { resolveActiveProfile, settingsKeyForProfile, type ProfileRecord } from 
 import { sanitizeManifestSettings, type ProfileManifest } from "./archive.ts";
 import { createLocalBrowserStorage, type ExportedDiskData } from "./profile-storage.ts";
 import { getAccessToken } from "./auth-client.ts";
-import { GoogleDriveBackupClient } from "./drive-backup.ts";
+import {
+	loadDriveAutoSaveMinutes, saveDriveAutoSaveMinutes, sha256Hex, shouldSkipDriveAutoSave,
+	type DriveAutoSaveMinutes, type DriveAutoSaveStatus,
+} from "./drive-autosave.ts";
+import { DriveApiError, GoogleDriveBackupClient } from "./drive-backup.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
 import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts";
@@ -745,11 +749,125 @@ export function start(): void {
 		clearSnapshot: (targetId) => clearSession(undefined, targetId),
 	});
 	const driveClient = () => new GoogleDriveBackupClient({ getToken: async (o) => (await getAccessToken(o)).accessToken });
+	let autoSaveMinutes: DriveAutoSaveMinutes = loadDriveAutoSaveMinutes(profileId);
+	let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+	let autoSaveInFlight = false;
+	let autoSaveLastHash: string | null = null;
+	let autoSaveBackoffMs = 0;
+	let autoSaveBackoffUntil = 0;
+	const autoSaveListeners = new Set<(st: DriveAutoSaveStatus) => void>();
+	let autoSaveStatus: DriveAutoSaveStatus = {
+		minutes: autoSaveMinutes,
+		state: autoSaveMinutes === 0 ? "off" : "idle",
+		lastSavedAt: null,
+		lastCheckedAt: null,
+		nextRunAt: null,
+		message: null,
+	};
+	const emitAutoSave = (patch: Partial<DriveAutoSaveStatus>) => {
+		autoSaveStatus = { ...autoSaveStatus, ...patch };
+		for (const fn of autoSaveListeners) fn(autoSaveStatus);
+	};
+	const scheduleAutoSave = (delayMs?: number) => {
+		if (autoSaveTimer !== null) { clearTimeout(autoSaveTimer); autoSaveTimer = null; }
+		if (autoSaveMinutes === 0) {
+			emitAutoSave({ minutes: 0, state: "off", nextRunAt: null, message: null });
+			return;
+		}
+		const waitMs = delayMs ?? autoSaveMinutes * 60_000;
+		const nextRunAt = Date.now() + waitMs;
+		emitAutoSave({ minutes: autoSaveMinutes, nextRunAt });
+		autoSaveTimer = setTimeout(() => { void runDriveAutoSave(); }, waitMs);
+	};
+	const runDriveAutoSave = async () => {
+		autoSaveTimer = null;
+		const now = Date.now();
+		const skip = shouldSkipDriveAutoSave({
+			minutes: autoSaveMinutes,
+			signedIn: Boolean(KW.authConfigured && KW.authUser),
+			running: Boolean(vm && !ended() && running && !suspending && !holdState),
+			online: typeof navigator === "undefined" ? true : navigator.onLine !== false,
+			busy: autoSaveInFlight,
+			now,
+			backoffUntil: autoSaveBackoffUntil,
+		});
+		if (skip) {
+			if (skip === "disabled") { emitAutoSave({ state: "off", nextRunAt: null }); return; }
+			if (skip === "offline") emitAutoSave({ state: "paused", message: "Offline — waiting to retry" });
+			else if (skip === "unsigned") emitAutoSave({ state: "paused", message: "Sign in to Google to enable auto-save" });
+			else if (skip === "backoff") {
+				scheduleAutoSave(Math.max(5_000, autoSaveBackoffUntil - now));
+				return;
+			}
+			scheduleAutoSave();
+			return;
+		}
+		autoSaveInFlight = true;
+		emitAutoSave({ state: "saving", lastCheckedAt: now, message: "Checking disk for changes…" });
+		try {
+			const { manifest, disk } = await buildBackupPayload(activeProfile, false);
+			const hash = await sha256Hex(disk);
+			if (hash === autoSaveLastHash) {
+				autoSaveBackoffMs = 0;
+				autoSaveBackoffUntil = 0;
+				emitAutoSave({ state: "unchanged", lastCheckedAt: Date.now(), message: "No changes since last Drive save (0 API calls)" });
+			} else {
+				const saved = await driveClient().saveBackup(manifest, disk, null, (step) => ui.hostLog(`[host] drive auto-save: ${step}`));
+				autoSaveLastHash = hash;
+				autoSaveBackoffMs = 0;
+				autoSaveBackoffUntil = 0;
+				emitAutoSave({ state: "saved", lastSavedAt: saved.exportedAt, lastCheckedAt: Date.now(), message: `Auto-saved (${fmtSize(disk.byteLength)})` });
+				ui.hostLog(`[host] drive auto-save: saved "${manifest.name}" (${fmtSize(disk.byteLength)})`);
+			}
+		} catch (e) {
+			const isQuota = e instanceof DriveApiError && e.quota;
+			if (isQuota) {
+				autoSaveBackoffMs = Math.min(60 * 60_000, Math.max(5 * 60_000, autoSaveBackoffMs * 2));
+				autoSaveBackoffUntil = Date.now() + autoSaveBackoffMs;
+				emitAutoSave({ state: "paused", message: `Drive rate limit hit — paused for ${Math.round(autoSaveBackoffMs / 60_000)} min` });
+				ui.hostLog(`[host] drive auto-save paused (rate limit): ${(e as Error).message}`);
+				scheduleAutoSave(autoSaveBackoffMs);
+				return;
+			}
+			emitAutoSave({ state: "error", message: `Auto-save failed: ${(e as Error)?.message ?? e}` });
+			ui.hostLog(`[host] drive auto-save failed: ${(e as Error)?.message ?? e}`);
+		} finally {
+			autoSaveInFlight = false;
+		}
+		scheduleAutoSave();
+	};
+	KW.driveAutoSave = {
+		getMinutes: () => autoSaveMinutes,
+		setMinutes: (minutes) => {
+			autoSaveMinutes = minutes;
+			saveDriveAutoSaveMinutes(profileId, minutes);
+			autoSaveBackoffMs = 0;
+			autoSaveBackoffUntil = 0;
+			emitAutoSave({ minutes, state: minutes === 0 ? "off" : "idle", message: minutes === 0 ? null : `Will check every ${minutes} min` });
+			scheduleAutoSave();
+		},
+		getStatus: () => autoSaveStatus,
+		subscribe: (listener) => {
+			autoSaveListeners.add(listener);
+			listener(autoSaveStatus);
+			return () => { autoSaveListeners.delete(listener); };
+		},
+	};
+	if (autoSaveMinutes > 0) scheduleAutoSave();
 	KW.backupToDrive = async (opts = {}) => {
-		const { manifest, disk, snapshot } = await buildBackupPayload(activeProfile, Boolean(opts.includeSnapshot));
-		const saved = await driveClient().saveBackup(manifest, disk, snapshot, (step) => ui.hostLog(`[host] drive backup: ${step}`));
-		ui.hostLog(`[host] drive backup: saved "${manifest.name}" (${fmtSize(disk.byteLength)} disk${snapshot ? `, ${fmtSize(snapshot.byteLength)} session` : ""})`);
-		return saved;
+		autoSaveInFlight = true;
+		try {
+			const { manifest, disk, snapshot } = await buildBackupPayload(activeProfile, Boolean(opts.includeSnapshot));
+			const saved = await driveClient().saveBackup(manifest, disk, snapshot, (step) => ui.hostLog(`[host] drive backup: ${step}`));
+			if (!snapshot) {
+				autoSaveLastHash = await sha256Hex(disk);
+				emitAutoSave({ state: "saved", lastSavedAt: saved.exportedAt, message: `Saved (${fmtSize(disk.byteLength)})` });
+			}
+			ui.hostLog(`[host] drive backup: saved "${manifest.name}" (${fmtSize(disk.byteLength)} disk${snapshot ? `, ${fmtSize(snapshot.byteLength)} session` : ""})`);
+			return saved;
+		} finally {
+			autoSaveInFlight = false;
+		}
 	};
 	KW.restoreFromDrive = async (summary, opts = {}) => {
 		const decoded = await driveClient().loadBackup(summary, (step) => ui.hostLog(`[host] drive restore: ${step}`));

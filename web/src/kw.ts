@@ -129,6 +129,8 @@ export interface KWGlobal {
 	pendingDriveRestore?: import("./drive-backup.ts").DriveBackupSummary | null;
 	/** Save the active profile's backup to Google Drive (boot.ts). */
 	backupToDrive?: (opts?: { includeSnapshot?: boolean }) => Promise<import("./drive-backup.ts").DriveBackupSummary>;
+	/** Per-profile automatic Google Drive disk backup controller (boot.ts). */
+	driveAutoSave?: import("./drive-autosave.ts").DriveAutoSaveApi;
 	/** Restore a Drive backup into the matching profile or a new profile (boot.ts). */
 	restoreFromDrive?: (summary: import("./drive-backup.ts").DriveBackupSummary, opts?: { asNewProfile?: boolean }) => Promise<import("./profile-storage.ts").ImportResult>;
 	[key: string]: unknown;
