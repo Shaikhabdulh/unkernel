@@ -3,6 +3,7 @@
 // Settings -> Session controls for multi-user profiles, portable local backups
 // (.kwsparse.gz / .kwprofile), and backup-only Google Drive sync.
 import { useCallback, useEffect, useRef, useState } from "react";
+import { encodeKwProfile } from "../archive.ts";
 import { fetchAuthStatus, getAccessToken, logoutGoogle, startGoogleLogin } from "../auth-client.ts";
 import { allowLeave } from "../autosuspend.ts";
 import { GoogleDriveBackupClient, type DriveBackupSummary } from "../drive-backup.ts";
@@ -15,6 +16,34 @@ const fmtBytes = (n: number): string => {
 	if (n < 1024) return `${n} B`;
 	if (n < 1048576) return `${(n / 1024).toFixed(1)} KiB`;
 	return `${(n / 1048576).toFixed(1)} MiB`;
+};
+
+const fmtRelative = (ms: number): string => {
+	if (!ms || ms <= 0) return "";
+	const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+	if (sec < 60) return "just now";
+	const min = Math.floor(sec / 60);
+	if (min < 60) return `${min}m ago`;
+	const hr = Math.floor(min / 60);
+	if (hr < 24) return `${hr}h ago`;
+	const day = Math.floor(hr / 24);
+	return `${day}d ago`;
+};
+
+const fmtDateTime = (ms: number): string => {
+	if (!ms || ms <= 0) return "unknown date";
+	const rel = fmtRelative(ms);
+	return `${new Date(ms).toLocaleString()}${rel ? ` (${rel})` : ""}`;
+};
+
+const STATUS_BADGE: Record<DriveAutoSaveStatus["state"], { label: string; cls: string }> = {
+	off: { label: "Manual", cls: "bg-bg/70 text-faint border-line" },
+	idle: { label: "Scheduled", cls: "bg-accent/10 text-accent border-accent/30" },
+	saving: { label: "Saving…", cls: "bg-accent/15 text-accent border-accent/40" },
+	saved: { label: "Synced", cls: "bg-ok/15 text-ok border-ok/30" },
+	unchanged: { label: "Up to date", cls: "bg-ok/10 text-ok border-ok/25" },
+	paused: { label: "Paused", cls: "bg-warn/15 text-warn border-warn/30" },
+	error: { label: "Error", cls: "bg-err/15 text-err border-err/30" },
 };
 
 function downloadBlob(blob: Blob, filename: string): void {
@@ -217,6 +246,43 @@ export function SessionProfiles() {
 		}
 	};
 
+	const deleteDriveBackup = async (summary: DriveBackupSummary) => {
+		const taken = summary.exportedAt > 0 ? ` taken ${new Date(summary.exportedAt).toLocaleString()}` : "";
+		if (!confirm(`Delete Google Drive backup "${summary.name}"${taken}? Your local browser data will not be touched.`)) return;
+		setBusy("Deleting from Google Drive…");
+		setNote(null);
+		try {
+			const client = new GoogleDriveBackupClient({ getToken: async (o) => (await getAccessToken(o)).accessToken });
+			await client.deleteBackup(summary);
+			setBackups((prev) => prev.filter((b) => b.manifestFileId !== summary.manifestFileId));
+			setNote(`Deleted Google Drive backup "${summary.name}". Local browser data is unchanged.`);
+		} catch (e) {
+			setNote(`Drive delete failed: ${(e as Error)?.message ?? e}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const downloadDriveBackup = async (summary: DriveBackupSummary) => {
+		setBusy("Downloading backup from Drive…");
+		setNote(null);
+		try {
+			const client = new GoogleDriveBackupClient({ getToken: async (o) => (await getAccessToken(o)).accessToken });
+			const decoded = await client.loadBackup(summary);
+			const packed = encodeKwProfile(decoded.manifest, decoded.disk, decoded.snapshot);
+			const safe = summary.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-|-$/g, "") || "profile";
+			downloadBlob(new Blob([packed as Uint8Array<ArrayBuffer>], { type: "application/octet-stream" }), `${safe}.kwprofile`);
+			setNote(`Downloaded "${summary.name}" (${fmtBytes(packed.byteLength)}).`);
+		} catch (e) {
+			setNote(`Drive download failed: ${(e as Error)?.message ?? e}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const totalDriveBytes = backups.reduce((sum, b) => sum + b.diskBytes + b.snapshotBytes, 0);
+	const badge = STATUS_BADGE[autoSave.state];
+
 	const signIn = () => {
 		if (!confirm("Redirecting to Google will leave this running page. Unsaved changes in /tmp will be lost. Continue?")) return;
 		try { sessionStorage.removeItem("kw-auth-mode"); } catch {}
@@ -311,35 +377,94 @@ export function SessionProfiles() {
 						<span className="text-[11.5px] text-faint">Saves backups privately in your Drive app folder.</span>
 					</div>
 				) : (
-					<div className="flex flex-col gap-2.5">
-						<div className="flex flex-wrap items-center gap-2 text-[12px]">
-							<span className="text-fg">Signed in as <strong>{userEmail}</strong></span>
-							<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void saveToDrive()}>Save to Drive</button>
-							<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void refreshDrive()}>Refresh</button>
-							<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void signOut()}>Sign out</button>
+					<div className="flex flex-col gap-3">
+						<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-bg/40 px-3 py-2.5 text-[12px]">
+							<div className="min-w-0">
+								<div className="truncate font-medium text-fg">{userEmail}</div>
+								<div className="text-[11px] text-faint">
+									{backups.length === 0
+										? "No backups in Drive yet"
+										: `${backups.length} backup${backups.length === 1 ? "" : "s"} · ${fmtBytes(totalDriveBytes)} in Drive`}
+								</div>
+							</div>
+							<div className="flex flex-wrap items-center gap-1.5">
+								<button type="button" className="btn btn-primary btn-sm" disabled={!!busy} onClick={() => void saveToDrive()}>Save to Drive</button>
+								<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void refreshDrive()}>Refresh</button>
+								<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void signOut()}>Sign out</button>
+							</div>
 						</div>
-						<div className="flex flex-wrap items-center gap-2 text-[12px]">
-							<label htmlFor="drive-autosave-select" className="text-muted">Auto-save interval (this profile)</label>
-							<select
-								id="drive-autosave-select"
-								className="field h-7 px-2 text-[12px]"
-								value={autoSave.minutes}
-								onChange={(e) => KW.driveAutoSave?.setMinutes(normalizeDriveAutoSaveMinutes(e.currentTarget.value))}
-							>
-								{DRIVE_AUTOSAVE_OPTIONS.map((m) => (
-									<option key={m} value={m}>{m === 0 ? "Off (manual only)" : `Every ${m} min`}</option>
-								))}
-							</select>
-							{autoSave.lastSavedAt && (
-								<span className="text-[11px] text-faint">Last saved: {new Date(autoSave.lastSavedAt).toLocaleTimeString()}</span>
-							)}
+
+						<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line px-3 py-2 text-[12px]">
+							<div className="flex flex-wrap items-center gap-2">
+								<label htmlFor="drive-autosave-select" className="text-muted">Auto-save</label>
+								<select
+									id="drive-autosave-select"
+									className="field h-7 px-2 text-[12px]"
+									value={autoSave.minutes}
+									onChange={(e) => KW.driveAutoSave?.setMinutes(normalizeDriveAutoSaveMinutes(e.currentTarget.value))}
+								>
+									{DRIVE_AUTOSAVE_OPTIONS.map((m) => (
+										<option key={m} value={m}>{m === 0 ? "Off (manual only)" : `Every ${m} min`}</option>
+									))}
+								</select>
+								<span className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${badge.cls}`}>{badge.label}</span>
+							</div>
+							<div className="text-[11px] text-faint">
+								{autoSave.lastSavedAt ? `Last saved ${fmtDateTime(autoSave.lastSavedAt)}` : autoSave.message ?? "Saves disk only (.kwsparse.gz)"}
+							</div>
 						</div>
-						{autoSave.message && (
+
+						{autoSave.message && autoSave.lastSavedAt && (
 							<p className="text-[11.5px] text-muted">{autoSave.message}</p>
 						)}
-						<div className="rounded-md border border-line bg-bg/40 px-3 py-2 text-[11.5px] leading-relaxed text-muted">
-							<p className="font-medium text-fg">Where backups live &amp; how limits work</p>
-							<ul className="mt-1 list-disc space-y-1 pl-4">
+
+						<div className="flex flex-col gap-2">
+							<div className="flex items-center justify-between">
+								<span className="text-[11.5px] font-medium uppercase tracking-wide text-faint">Saved Drive backups</span>
+								{busy && <span className="text-[11px] text-accent">{busy}</span>}
+							</div>
+							{backups.length === 0 ? (
+								<div className="rounded-lg border border-dashed border-line px-3 py-4 text-center text-[12px] text-faint">
+									No saved backups in Google Drive yet. Click <strong>Save to Drive</strong> to create your first backup.
+								</div>
+							) : (
+								<ul className="flex flex-col gap-2">
+									{backups.map((b) => (
+										<li key={b.manifestFileId} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-bg/30 px-3 py-2.5">
+											<div className="min-w-0 flex-1">
+												<div className="flex flex-wrap items-center gap-1.5">
+													<span className="truncate text-[13px] font-medium text-fg">{b.name}</span>
+													{b.distro && <span className="rounded border border-line bg-surface px-1.5 py-0.5 text-[10.5px] text-muted">{b.distro}</span>}
+													{b.snapshotBytes > 0 && <span className="rounded border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-[10.5px] text-accent">+ session</span>}
+												</div>
+												<div className="mt-0.5 text-[11.5px] text-muted">
+													Taken {fmtDateTime(b.exportedAt)}
+												</div>
+												<div className="mt-0.5 text-[11px] text-faint">
+													{fmtBytes(b.diskBytes)} disk{b.snapshotBytes > 0 ? ` + ${fmtBytes(b.snapshotBytes)} session` : ""} · ID: <code>{b.profileId}</code>
+												</div>
+											</div>
+											<div className="flex shrink-0 flex-wrap items-center gap-1.5">
+												<button type="button" className="btn btn-primary btn-sm" disabled={!!busy} onClick={() => void restoreFromDrive(b)}>Restore</button>
+												<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void downloadDriveBackup(b)}>Download</button>
+												<button
+													type="button"
+													className="btn btn-sm border-err/40 text-err hover:bg-err/10"
+													disabled={!!busy}
+													onClick={() => void deleteDriveBackup(b)}
+												>
+													Delete
+												</button>
+											</div>
+										</li>
+									))}
+								</ul>
+							)}
+						</div>
+
+						<details className="rounded-lg border border-line bg-bg/30 px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+							<summary className="cursor-pointer select-none font-medium text-fg">Where backups live &amp; how limits work</summary>
+							<ul className="mt-2 list-disc space-y-1 pl-4">
 								<li>
 									<strong>Hidden Drive folder:</strong> saved in your private Google Drive App Data folder (<code>drive.appdata</code>), so they will not appear in <em>My Drive</em> and unkernel cannot read your personal files. View or delete them in <strong>Google Drive → Settings (⚙) → Manage apps → unkernel</strong>.
 								</li>
@@ -350,21 +475,7 @@ export function SessionProfiles() {
 									<strong>Before closing:</strong> changes made after the last auto-save stay safely in this browser&apos;s local OPFS disk until the next save.
 								</li>
 							</ul>
-						</div>
-						{backups.length > 0 && (
-							<ul className="flex flex-col gap-1.5">
-								{backups.map((b) => (
-									<li key={b.profileId} className="flex flex-wrap items-center gap-2 rounded-md border border-line px-2.5 py-1.5">
-										<span className="text-[12.5px] font-medium text-fg">{b.name}</span>
-										<span className="mr-auto text-[11px] text-faint">
-											{b.distro ? `${b.distro} · ` : ""}{fmtBytes(b.diskBytes)}
-											{b.snapshotBytes > 0 ? ` + ${fmtBytes(b.snapshotBytes)} session` : ""}
-										</span>
-										<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void restoreFromDrive(b)}>Restore</button>
-									</li>
-								))}
-							</ul>
-						)}
+						</details>
 					</div>
 				)}
 			</div>

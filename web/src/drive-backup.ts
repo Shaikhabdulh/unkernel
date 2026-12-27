@@ -295,11 +295,16 @@ export class GoogleDriveBackupClient {
 		return { manifest, disk, snapshot };
 	}
 
-	/** Delete all Drive files belonging to a backup summary. */
+	/** Delete all Drive files belonging to a backup summary (manifest first; tolerates 404). */
 	async deleteBackup(summary: DriveBackupSummary): Promise<void> {
-		const ids = [summary.snapshotFileId, summary.diskFileId, summary.manifestFileId].filter((id): id is string => Boolean(id));
+		const ids = [summary.manifestFileId, summary.diskFileId, summary.snapshotFileId].filter((id): id is string => Boolean(id));
 		for (const id of ids) {
-			await this.#request(`${DRIVE_API}/${encodeURIComponent(id)}`, { method: "DELETE" });
+			try {
+				await this.#request(`${DRIVE_API}/${encodeURIComponent(id)}`, { method: "DELETE" });
+			} catch (e) {
+				if (e instanceof DriveApiError && e.status === 404) continue;
+				throw e;
+			}
 		}
 	}
 }

@@ -230,3 +230,21 @@ test("loadBackup rejects malformed manifest JSON missing required fields", async
 		/version|manifest/i,
 	);
 });
+
+test("deleteBackup removes manifest first and ignores 404 for already-removed files", async () => {
+	const deletedOrder: string[] = [];
+	const client = new GoogleDriveBackupClient({
+		getToken: async () => "tok",
+		fetchImpl: async (input, init) => {
+			assert.equal(init?.method, "DELETE");
+			const id = String(input).split("/").pop()!;
+			deletedOrder.push(id);
+			return new Response(null, { status: id === "d1" ? 404 : 204 });
+		},
+	});
+	await client.deleteBackup({
+		profileId: "default", name: "Default", exportedAt: 1000, diskBytes: 10, snapshotBytes: 5,
+		distro: "debian", manifestFileId: "m1", diskFileId: "d1", snapshotFileId: "s1",
+	});
+	assert.deepEqual(deletedOrder, ["m1", "d1", "s1"]);
+});
