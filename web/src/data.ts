@@ -133,10 +133,11 @@ export const OTHER_TAB = "open in another tab";
  * anything touches the disk; not held: no data disk); `size` (bytes) grows
  * a smaller saved disk (openDataDisk()).
  */
-export async function attachDataDisk({ enabled, bundled, size, lock, log, onError }: {
+export async function attachDataDisk({ enabled, bundled, size, name = DATA_DISK_NAME, lock, log, onError }: {
 	enabled: boolean;
 	bundled: Uint8Array | undefined;
 	size?: number;
+	name?: string;
 	lock: DiskLock | null;
 	log: (m: string) => void;
 	onError: (e: unknown) => void;
@@ -144,12 +145,12 @@ export async function attachDataDisk({ enabled, bundled, size, lock, log, onErro
 	const backend = "idb";
 	if (!enabled) return { disk: null, lock: null, backend, reason: "off (?data=0)" };
 	if (typeof indexedDB === "undefined") return { disk: null, lock: null, backend, reason: "no IndexedDB in this browser" };
-	lock ??= await acquireDiskLock();
+	lock ??= await acquireDiskLock(name);
 	if (!lock.held) return { disk: null, lock, backend, reason: OTHER_TAB };
 	const tpl = loadTemplate(bundled);
 	if (!tpl.bytes) return { disk: null, lock, backend, reason: `no template (${tpl.from})` };
 	try {
-		const disk = await openDataDisk({ template: tpl.bytes, size, log, onError });
+		const disk = await openDataDisk({ name, template: tpl.bytes, size, log, onError });
 		return { disk, lock, backend, from: tpl.from };
 	} catch (e) {
 		// A saved disk of another format, one moved to OPFS (a fenced copy), or
@@ -157,15 +158,15 @@ export async function attachDataDisk({ enabled, bundled, size, lock, log, onErro
 		// of the template.
 		const err = e as Error;
 		log(`[host] data disk: not attached persistently: ${err.name}: ${err.message}`);
-		const disk = await openDataDisk({ template: tpl.bytes, mode: "snapshot", size, log, snapshotLimit: 0 });
+		const disk = await openDataDisk({ name, template: tpl.bytes, mode: "snapshot", size, log, snapshotLimit: 0 });
 		const why = err.name === "DataDiskFormatError" ? err.message : `IndexedDB failed (${err.name}: ${err.message})`;
 		return { disk, lock, backend, from: tpl.from, notice: `${why}; this tab's /data is a fresh disk in memory (changes are not saved)` };
 	}
 }
 
 /** What IndexedDB and OPFS hold of the data disk (dataDiskInfo(): nothing opened, nothing written). */
-export async function dataStores(): Promise<{ idb: DataDiskInfo; opfs: DataDiskInfo }> {
-	const [idb, opfs] = await Promise.all([dataDiskInfo({ backend: "idb" }), dataDiskInfo({ backend: "opfs" })]);
+export async function dataStores(name = DATA_DISK_NAME): Promise<{ idb: DataDiskInfo; opfs: DataDiskInfo }> {
+	const [idb, opfs] = await Promise.all([dataDiskInfo({ name, backend: "idb" }), dataDiskInfo({ name, backend: "opfs" })]);
 	return { idb, opfs };
 }
 
@@ -193,18 +194,19 @@ export function runDataJob<T>(job: DataJob, { onProgress, log }: { onProgress?: 
 }
 
 /** Remove the OPFS data disk (its directory; DiskInUseError while a worker has it open). */
-export const resetOpfsDataDisk = (): Promise<void> => resetDataDisk({ backend: "opfs" });
+export const resetOpfsDataDisk = (name = DATA_DISK_NAME): Promise<void> => resetDataDisk({ name, backend: "opfs" });
 
 /** Download the disk's current content as a .kwsparse.gz file. */
-export async function exportDataDisk(disk: CowDisk): Promise<{ name: string; blocks: number; bytes: number }> {
+export async function exportDataDisk(disk: CowDisk, label = DATA_DISK_NAME): Promise<{ name: string; blocks: number; bytes: number }> {
 	const { parts, blocks } = await disk.exportParts();
-	return downloadKwsparse(parts, blocks);
+	return downloadKwsparse(parts, blocks, label);
 }
 
 /** Download kwsparse parts (CowDisk.exportParts(), here or from the kernel worker) as a .kwsparse.gz file. */
-export async function downloadKwsparse(parts: BlobPart[], blocks: number): Promise<{ name: string; blocks: number; bytes: number }> {
+export async function downloadKwsparse(parts: BlobPart[], blocks: number, label = DATA_DISK_NAME): Promise<{ name: string; blocks: number; bytes: number }> {
 	const blob = await gzipBlob(parts);
-	const name = `kwdata-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.kwsparse.gz`;
+	const safe = label.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || DATA_DISK_NAME;
+	const name = `${safe}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.kwsparse.gz`;
 	const a = document.createElement("a");
 	a.href = URL.createObjectURL(blob);
 	a.download = name;

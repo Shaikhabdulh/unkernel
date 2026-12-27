@@ -230,6 +230,8 @@
 import { DEFAULT_MEMORY_FALLBACK_MIB, MAX_CPUS, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
 import { distros as DISTROS } from "virtual:unkernel-kernel";
 import { autoSuspendDefault, parseAutoSuspend } from "./autosuspend.ts";
+import { SETTING_NAMES, activeProfileId, settingsKeyForProfile } from "./profiles.ts";
+export { SETTING_NAMES };
 
 /** A distro image the page offers (virtual:unkernel-kernel). */
 export interface DistroEntry {
@@ -303,26 +305,25 @@ function dataSizeParam(v: string | null): number {
 /** The command line without ?append=. */
 export const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init";
 
-/** localStorage: the saved settings (the header above), a JSON object of strings. */
+/** localStorage: the default profile's saved settings (profile-scoped via settingsKeyForProfile()). */
 export const SETTINGS_KEY = "kw.settings";
-/** The settings' names. ?net=0 is read as ?wisp=0 and never saved. */
-export const SETTING_NAMES: readonly string[] = ["mem", "swap", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost"];
 
-/** The saved settings ({} where there are none or localStorage refuses). */
-export function loadSettings(): Record<string, string> {
+/** The saved settings for `profileId` ({} where there are none or localStorage refuses). */
+export function loadSettings(profileId: string = activeProfileId()): Record<string, string> {
 	try {
-		const v: unknown = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}");
+		const v: unknown = JSON.parse(localStorage.getItem(settingsKeyForProfile(profileId)) ?? "{}");
 		if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).filter(([k, x]) => SETTING_NAMES.includes(k) && typeof x === "string"));
 	} catch {}
 	return {};
 }
 
-/** Saves the settings for the next load (none: removes the key); false where localStorage refuses. */
-export function saveSettings(s: Record<string, string>): boolean {
+/** Saves the settings for `profileId` (none: removes the key); false where localStorage refuses. */
+export function saveSettings(s: Record<string, string>, profileId: string = activeProfileId()): boolean {
 	const keep = Object.entries(s).filter(([k]) => SETTING_NAMES.includes(k) && k !== "net");
+	const key = settingsKeyForProfile(profileId);
 	try {
-		if (keep.length) localStorage.setItem(SETTINGS_KEY, JSON.stringify(Object.fromEntries(keep)));
-		else localStorage.removeItem(SETTINGS_KEY);
+		if (keep.length) localStorage.setItem(key, JSON.stringify(Object.fromEntries(keep)));
+		else localStorage.removeItem(key);
 		return true;
 	} catch {
 		return false;

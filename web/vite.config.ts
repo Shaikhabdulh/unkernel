@@ -271,6 +271,14 @@ export default defineConfig({
 				// The images on the Node server (the dev server answers them in
 				// kernelPlugin() before Nitro sees them; Vercel's CDN serves them).
 				{ route: "/distros/**", handler: "./server/distros.ts" },
+				// Same-origin GitHub release asset proxy for Range/COEP loading on *.workers.dev.
+				{ route: "/release/**", handler: "./server/release.ts" },
+				// Stateless Google OAuth 2.0 + PKCE endpoints (server/auth-google.ts).
+				{ route: "/api/auth/google/**", handler: "./server/auth-google.ts" },
+				// Read-only D1 admin access API and dashboard (server/admin-api.ts, server/admin.ts).
+				{ route: "/api/admin/**", handler: "./server/admin-api.ts" },
+				{ route: "/admin", handler: "./server/admin.ts" },
+				{ route: "/admin/**", handler: "./server/admin.ts" },
 			],
 			hooks: {
 				compiled(n) { output = { dir: n.options.output.dir, publicDir: n.options.output.publicDir, preset: n.options.preset }; },
@@ -293,6 +301,11 @@ export default defineConfig({
 				// the hit-phase route unkernel:distro-images adds (a found file only,
 				// so a 404 is never cached for a year).
 				"/distros/**": { headers: { "cross-origin-resource-policy": "same-origin" } },
+				"/release/**": { headers: { "cross-origin-resource-policy": "same-origin" } },
+				"/api/auth/**": { headers: { "cache-control": "no-store" } },
+				"/api/admin/**": { headers: { "cache-control": "no-store" } },
+				"/admin": { headers: { "cache-control": "no-store" } },
+				"/admin/**": { headers: { "cache-control": "no-store" } },
 			},
 		}),
 		{

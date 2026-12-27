@@ -52,6 +52,7 @@ import { Keyboard } from "./KeysHud.tsx";
 import { DesktopSettings } from "./DesktopSettings.tsx";
 import { BluetoothIcon, DiskIcon, DisplayIcon, KeysIcon, LayersIcon, MemIcon, PauseIcon, PlugIcon, PreviewIcon, Triangle, UsbIcon, WallpaperIcon } from "./icons.tsx";
 import { DisplayOptions, DistroOptions, FontSize, MachineOptions, NetworkOptions, SessionOptions, StorageOptions, TermGlass, TermTheme } from "./Options.tsx";
+import { SessionProfiles } from "./SessionProfiles.tsx";
 import { TailscaleSettings } from "./TailscaleSettings.tsx";
 
 const SECTIONS: SectionDef[] = [
@@ -106,7 +107,7 @@ export function Settings() {
 				: id === "bluetooth" ? <BluetoothSettings />
 				: id === "usb" ? <UsbDevices />
 				: id === "desktop" ? <DesktopSettings />
-				: id === "session" ? <SessionOptions />
+				: id === "session" ? <><SessionOptions /><SessionProfiles /></>
 				: id === "keys" ? <KeysHelp />
 				: <AboutInfo />}
 			footer={<>

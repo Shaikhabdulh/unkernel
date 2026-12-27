@@ -120,6 +120,17 @@ export interface KWGlobal {
 	wayland?: typeof import("./wayland.ts").waylandApi;
 	/** The guest preview's Browser window (preview.ts): open(port) opens or focuses it there (false: not a port), close(), and the /vm/ URL of a guest port. */
 	preview?: { open(port?: number | string): boolean; close(): void; url(port: number, path?: string): string };
+	/** Profile storage seam (boot.ts wires createLocalBrowserStorage()). */
+	profiles?: import("./profile-storage.ts").ProfileStorage;
+	/** Active Google auth state set by LoginGate / main.tsx (tokens stay in auth-client.ts RAM). */
+	authConfigured?: boolean;
+	authUser?: import("./auth-client.ts").AuthUser | null;
+	/** Drive backup selected on LoginGate to restore before boot.ts opens the VM. */
+	pendingDriveRestore?: import("./drive-backup.ts").DriveBackupSummary | null;
+	/** Save the active profile's backup to Google Drive (boot.ts). */
+	backupToDrive?: (opts?: { includeSnapshot?: boolean }) => Promise<import("./drive-backup.ts").DriveBackupSummary>;
+	/** Restore a Drive backup into the matching profile or a new profile (boot.ts). */
+	restoreFromDrive?: (summary: import("./drive-backup.ts").DriveBackupSummary, opts?: { asNewProfile?: boolean }) => Promise<import("./profile-storage.ts").ImportResult>;
 	[key: string]: unknown;
 }
 

@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Nitro route wrapper for /admin (see server/admin-page.ts).
+import { defineHandler } from "nitro";
+import { readAdminEmails } from "./access-db.ts";
+import { handleAdminPage } from "./admin-page.ts";
+import { readAuthEnv } from "./auth-crypto.ts";
+
+export default defineHandler((event) => {
+	const cfEnv = (event.context as { cloudflare?: { env?: Record<string, unknown> } }).cloudflare?.env;
+	const envObj = cfEnv ?? (process.env as Record<string, unknown>);
+	const authEnv = readAuthEnv(envObj as Record<string, string | undefined>);
+	return handleAdminPage(event.req, authEnv, readAdminEmails(envObj));
+});

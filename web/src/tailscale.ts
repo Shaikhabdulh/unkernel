@@ -52,6 +52,7 @@ import { tailscaleServerOrigin, type Config } from "./config.ts";
 import { loadTailscale, type KernelHandle, type TailscaleClient, type TailscaleControlState, type TailscaleEvent, type TailscaleExitNodeStatus, type TailscaleSpec, type TailscaleStatus } from "./sdk.ts";
 import { ui$, type Options, type TailscaleView } from "./store.ts";
 import { openSection } from "./sysapps.ts";
+import { activeProfileId, tailscaleKeyForProfile } from "./profiles.ts";
 
 /** localStorage: the Tailscale secrets and the exit node, a JSON object { nodes?: { <server origin>: state }, authKey?: { server, key }, exitNodes?: { <server origin>: choice } } (the top of this file). */
 export const TAILSCALE_KEY = "kw.tailscale";
@@ -78,7 +79,7 @@ function validState(x: unknown): x is TailscaleControlState {
 function readSaved(): Saved & { invalid: string[] } {
 	const out: Saved & { invalid: string[] } = { nodes: {}, exitNodes: {}, invalid: [] };
 	try {
-		const v: unknown = JSON.parse(localStorage.getItem(TAILSCALE_KEY) ?? "{}");
+		const v: unknown = JSON.parse(localStorage.getItem(tailscaleKeyForProfile(activeProfileId())) ?? "{}");
 		if (!v || typeof v !== "object") return out;
 		const o = v as { nodes?: unknown; authKey?: unknown; exitNodes?: unknown };
 		if (o.nodes && typeof o.nodes === "object") {
@@ -104,8 +105,9 @@ function writeSaved(s: Saved): boolean {
 			...(s.authKey ? { authKey: s.authKey } : {}),
 			...(Object.keys(s.exitNodes).length ? { exitNodes: s.exitNodes } : {}),
 		};
-		if (Object.keys(out).length) localStorage.setItem(TAILSCALE_KEY, JSON.stringify(out));
-		else localStorage.removeItem(TAILSCALE_KEY);
+		const key = tailscaleKeyForProfile(activeProfileId());
+		if (Object.keys(out).length) localStorage.setItem(key, JSON.stringify(out));
+		else localStorage.removeItem(key);
 		return true;
 	} catch {
 		return false;

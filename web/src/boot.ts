@@ -45,7 +45,12 @@ import { desktop } from "./wm.ts";
 import { currentTerminal } from "./termtabs.ts";
 import { openFind } from "./termfind.ts";
 import { writeHistory } from "./termreplay.ts";
-import { ScreenTail, clearSession, loadSession, saveSession, sessionCpus, sessionInfo, sessionMismatch, type SessionDevices, type SessionMeta } from "./session.ts";
+import { ScreenTail, clearSession, deleteSessionDb, loadSession, loadSessionRaw, saveSession, saveSessionRaw, sessionCpus, sessionInfo, sessionMismatch, sessionMismatchDetail, type SessionDevices, type SessionMeta } from "./session.ts";
+import { resolveActiveProfile, settingsKeyForProfile, type ProfileRecord } from "./profiles.ts";
+import { sanitizeManifestSettings, type ProfileManifest } from "./archive.ts";
+import { createLocalBrowserStorage, type ExportedDiskData } from "./profile-storage.ts";
+import { getAccessToken } from "./auth-client.ts";
+import { GoogleDriveBackupClient } from "./drive-backup.ts";
 import { APPLE, CHORD, keyFor, PREFIX } from "./keys.ts";
 import { dropLegacyScope } from "./sw.ts";
 import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts";
@@ -142,6 +147,10 @@ export function start(): void {
 	const ui = KW.ui!;
 	const cfg = KW.config;
 	KW.started = true;
+	const { profile: activeProfile, warning: profileWarning } = resolveActiveProfile(location.search);
+	const profileId = activeProfile.id;
+	const diskName = activeProfile.diskName;
+	if (profileWarning) ui.hostLog(`[host] profiles: ${profileWarning}`);
 	const g = globalThis as unknown as { term?: WTerm; kernel?: Kernel; vm?: KernelHandle };
 	// A KernelInstance, or with ?worker=1 a WorkerKernel (no low-level kernel; the display, evdev and sound through messages).
 	let vm: KernelHandle | null = null;
@@ -205,7 +214,7 @@ export function start(): void {
 	 */
 	async function claimDisk(): Promise<void> {
 		if (!cfg.data || (typeof indexedDB === "undefined" && cfg.datastore === "idb")) return;
-		diskLock = await acquireDiskLock();
+		diskLock = await acquireDiskLock(diskName);
 		if (diskLock.held) return;
 		ui.hostLog(`[host] data disk: open in another tab (${diskLock.how})`);
 		unquiet();
@@ -213,8 +222,8 @@ export function start(): void {
 		/** The lock, once the other tab let go of it (never while `signal` is aborted: it is let go again). */
 		const taken = async (signal: AbortSignal): Promise<DiskLock> => {
 			for (;;) {
-				await diskLockFreed(signal);
-				const l = await acquireDiskLock();
+				await diskLockFreed(signal, diskName);
+				const l = await acquireDiskLock(diskName);
 				if (signal.aborted) { l.release?.(); return new Promise<DiskLock>(() => {}); }
 				if (l.held) return l;
 			}
@@ -252,7 +261,7 @@ export function start(): void {
 			const t = await Promise.race([retried, taken(watch.signal)]);
 			watch.abort();
 			if (t !== "retry") { ui.otherTab(null); return gotIt(t); }
-			const l = await acquireDiskLock();
+			const l = await acquireDiskLock(diskName);
 			if (l.held) {
 				diskLock = l;
 				ui.otherTab(null);
@@ -333,7 +342,7 @@ export function start(): void {
 		const t0 = performance.now();
 		let said = t0;
 		dataLog(`[host] data disk: ${again ? "going on removing" : "removing"} the old IndexedDB copy (${blocks} blocks) in the background; its meta stays, fenced`);
-		oldRemoval = runDataJob<number>({ op: "clear-moved" }, {
+		oldRemoval = runDataJob<number>({ op: "clear-moved", name: diskName }, {
 			log: dataLog,
 			onProgress: (n) => {
 				if (performance.now() - said < 5000) return;
@@ -354,7 +363,7 @@ export function start(): void {
 		if (cfg.datastoreWhy) dataLog(`[host] data disk: IndexedDB, not OPFS: ${cfg.datastoreWhy}`);
 		let attached: DataAttach;
 		try {
-			attached = await attachDataDisk({ enabled: cfg.data, bundled: bundledBoot(module).datadisk, size, lock: diskLock, log: dataLog, onError: saveError });
+			attached = await attachDataDisk({ enabled: cfg.data, bundled: bundledBoot(module).datadisk, size, name: diskName, lock: diskLock, log: dataLog, onError: saveError });
 		} catch (e) {
 			attached = { disk: null, lock: null, backend: "idb", reason: `failed: ${(e as Error).message}` };
 			console.error(e);
@@ -406,7 +415,7 @@ export function start(): void {
 		const t0 = performance.now();
 		let shown = 0;
 		try {
-			const r = await runDataJob<{ blocks: number; bytes: number; kept: boolean }>({ op: "migrate" }, {
+			const r = await runDataJob<{ blocks: number; bytes: number; kept: boolean }>({ op: "migrate", name: diskName }, {
 				log: dataLog,
 				onProgress: (done, total) => {
 					const pct = total ? Math.floor((100 * done) / total) : 100;
@@ -446,7 +455,7 @@ export function start(): void {
 	async function migrationCheck(): Promise<string | null> {
 		let st: Awaited<ReturnType<typeof dataStores>>;
 		try {
-			st = await dataStores();
+			st = await dataStores(diskName);
 		} catch (e) {
 			ui.hostLog(`[host] data disk: cannot read what IndexedDB and OPFS hold: ${(e as Error)?.message ?? e}`);
 			return null;
@@ -469,7 +478,7 @@ export function start(): void {
 		});
 		if (!move) {
 			try {
-				await fenceDataDisk({ log: dataLog });
+				await fenceDataDisk({ name: diskName, log: dataLog });
 			} catch (e) {
 				// Not fenced: nothing is removed, and the next load asks again.
 				ui.hostLog(`[host] data disk: could not set the IndexedDB disk aside: ${(e as Error)?.message ?? e}`);
@@ -494,7 +503,7 @@ export function start(): void {
 		else if (backend === "idb" && typeof indexedDB === "undefined") data = { disk: null, lock: null, backend, reason: "no IndexedDB in this browser" };
 		else if (otherTab) data = { disk: null, lock: diskLock, backend, reason: OTHER_TAB };
 		else {
-			const lock = diskLock ?? await acquireDiskLock();
+			const lock = diskLock ?? await acquireDiskLock(diskName);
 			let why: string | null = null;
 			if (backend === "opfs" && !(await opfsAvailable())) why = "the browser refused OPFS (navigator.storage.getDirectory(), e.g. in a private window)";
 			else if (backend === "opfs") why = await migrationCheck();
@@ -507,7 +516,7 @@ export function start(): void {
 				data = { disk: null, lock, backend, reason: "no IndexedDB in this browser" };
 			} else {
 				data = { disk: null, lock, backend, from: "bundled in the kernel", spec: true };
-				return [{ kind: "data", template: "bundled", mode: "persistent", backend, size, optional: true }];
+				return [{ kind: "data", template: "bundled", mode: "persistent", backend, name: diskName, size, optional: true }];
 			}
 		}
 		KW.dataDisk = null;
@@ -539,7 +548,7 @@ export function start(): void {
 	 */
 	KW.beforeReboot = async () => {
 		const own = [holdState?.saved, resumedSaved, strandedSaved].filter((t): t is number => typeof t === "number");
-		await Promise.all(own.map((t) => clearSession(t).catch(() => {})));
+		await Promise.all(own.map((t) => clearSession(t, profileId).catch(() => {})));
 		return KW.sync!();
 	};
 	document.addEventListener("visibilitychange", () => {
@@ -556,19 +565,19 @@ export function start(): void {
 			// Worker mode: the worker reads the disk (memory and store, or the OPFS files) and hands over the parts.
 			if (w.persistent && !(await KW.sync!())) ui.hostLog("[host] data disk: the guest did not confirm a sync; exporting what was flushed");
 			const { parts, blocks } = await vm.exportDisk(0);
-			const r = await downloadKwsparse(parts, blocks);
+			const r = await downloadKwsparse(parts, blocks, diskName);
 			ui.hostLog(`[host] data disk: exported ${r.blocks} blocks as ${r.name} (${fmtSize(r.bytes)}), from the kernel worker`);
 			return r;
 		}
 		if (!d) throw new Error(`no data disk is attached${data?.reason ? ` (${data.reason})` : ""}`);
 		if (d.persistent && !(await KW.sync!())) ui.hostLog("[host] data disk: the guest did not confirm a sync; exporting what was flushed");
-		const r = await exportDataDisk(d);
+		const r = await exportDataDisk(d, diskName);
 		ui.hostLog(`[host] data disk: exported ${r.blocks} blocks as ${r.name} (${fmtSize(r.bytes)})`);
 		return r;
 	};
 	async function takeOverData() {
 		if (data?.lock && !data.lock.held) throw new Error("the data disk is open in another tab; close it first");
-		if (!data?.lock && !(await acquireDiskLock()).held) throw new Error("the data disk is open in another tab; close it first");
+		if (!data?.lock && !(await acquireDiskLock(diskName)).held) throw new Error("the data disk is open in another tab; close it first");
 		if (cfg.worker) {
 			// The kernel worker writes the store (or holds the OPFS files): it must stop (and close it) before this page touches it.
 			if (!vm && kernelStarting) throw new Error("the kernel worker is still starting (it may be opening the data disk); try again once it runs");
@@ -591,8 +600,8 @@ export function start(): void {
 		await takeOverData();
 		// Any size: the next boot grows it to ?datasize=, if larger. OPFS: in a worker of its own (synchronous handles).
 		const r = dataBackend() === "opfs"
-			? await runDataJob<{ size: number; blocks: number }>({ op: "import", bytes }, { log: dataLog })
-			: await importDataDisk(bytes, { log: dataLog });
+			? await runDataJob<{ size: number; blocks: number }>({ op: "import", name: diskName, bytes }, { log: dataLog })
+			: await importDataDisk(bytes, { name: diskName, log: dataLog });
 		ui.hostLog(`[host] data disk: imported ${r.blocks} blocks into ${storeName(dataBackend())}; reloading`);
 		reloadPage();
 		return r;
@@ -600,10 +609,157 @@ export function start(): void {
 	/** Forget the saved data disk (the next boot starts from the template), then reload. */
 	KW.resetData = async () => {
 		await takeOverData();
-		if (dataBackend() === "opfs") await resetOpfsDataDisk();
-		else await resetDataDisk();
+		if (dataBackend() === "opfs") await resetOpfsDataDisk(diskName);
+		else await resetDataDisk({ name: diskName });
 		ui.hostLog(`[host] data disk: reset (${storeName(dataBackend())}); reloading`);
 		reloadPage();
+	};
+	// --- multi-user ProfileStorage seam and Drive backup helpers -------------
+	const gzipPartsToBytes = async (parts: BlobPart[]): Promise<Uint8Array> => {
+		const stream = new Blob(parts).stream().pipeThrough(new CompressionStream("gzip"));
+		return new Uint8Array(await new Response(stream).arrayBuffer());
+	};
+	const extractUid = (identity: string | undefined): string | undefined => {
+		if (!identity) return undefined;
+		return /uid=([^\s]+)/.exec(identity)?.[1];
+	};
+	const hasUrlOverride = (): boolean => {
+		const p = new URLSearchParams(location.search);
+		return ["distro", "net", "wisp", "display", "sound", "mic", "cam", "gl", "gpu", "shm", "data", "root"].some((k) => p.has(k));
+	};
+	const exportActiveOrStoredDisk = async (profile: ProfileRecord, includeSnapshot: boolean): Promise<ExportedDiskData | null> => {
+		const isCurrent = profile.id === profileId;
+		if (isCurrent && vm && !ended()) {
+			const d = data?.disk;
+			const w = d ? undefined : workerData();
+			if (w && vm instanceof WorkerKernel) {
+				if (!includeSnapshot && w.persistent) await KW.sync!();
+				const { parts } = await vm.exportDisk(0);
+				const bytes = await gzipPartsToBytes(parts);
+				return { bytes };
+			}
+			if (d) {
+				if (!includeSnapshot && d.persistent) await KW.sync!();
+				const { parts } = await d.exportParts();
+				const bytes = await gzipPartsToBytes(parts);
+				const st = d.snapshotState();
+				const uid = extractUid(st.identity);
+				return { bytes, ...(uid ? { uid } : {}), gen: st.gen };
+			}
+			return null;
+		}
+		const stores = await dataStores(profile.diskName);
+		const backend: DataDiskBackend | null = stores.opfs.complete ? "opfs" : (stores.idb.exists && stores.idb.complete && !stores.idb.fenced ? "idb" : null);
+		if (!backend) return null;
+		const r = await runDataJob<{ size: number; blocks: number; parts: BlobPart[]; uid: string; gen: number }>({ op: "export", name: profile.diskName, backend }, { log: dataLog });
+		return { bytes: await gzipPartsToBytes(r.parts), uid: r.uid, gen: r.gen };
+	};
+	const buildBackupPayload = async (profile: ProfileRecord, includeSnapshot: boolean): Promise<{ manifest: ProfileManifest; disk: Uint8Array; snapshot: Uint8Array | null }> => {
+		const isCurrent = profile.id === profileId;
+		const canHold = isCurrent && includeSnapshot && Boolean(vm && !ended() && running && !holdState && !suspending);
+		let held = false;
+		if (canHold) {
+			await KW.suspend!({ hold: true });
+			held = true;
+		}
+		try {
+			const disk = await exportActiveOrStoredDisk(profile, includeSnapshot);
+			if (!disk) throw new Error(`no data disk is available for profile "${profile.name}"`);
+			let snap = includeSnapshot ? await loadSessionRaw(profile.id) : null;
+			if (isCurrent && includeSnapshot && vm && !ended() && !held && !holdState) {
+				throw new Error("cannot safely include a running session snapshot while the VM is active");
+			}
+			// Only attach a snapshot whose recorded disk uid/gen matches the exported disk.
+			const snapDisk = snap?.meta.disks.find((dk) => dk.identity.includes(`${profile.diskName}-v1`) || dk.name.includes(`${profile.diskName}-v1`));
+			const snapUid = extractUid(snapDisk?.identity);
+			const snapGen = typeof snapDisk?.gen === "number" ? snapDisk.gen : undefined;
+			if (snap && disk.uid && (snapUid !== disk.uid || (typeof disk.gen === "number" && snapGen !== disk.gen))) {
+				snap = null;
+			}
+			const diskUid = snapUid ?? disk.uid;
+			const diskGen = snapGen ?? disk.gen;
+			const savedSettings = (() => {
+				try {
+					const raw: unknown = JSON.parse(localStorage.getItem(settingsKeyForProfile(profile.id)) ?? "{}");
+					return raw && typeof raw === "object" ? sanitizeManifestSettings(raw as Record<string, string>) : {};
+				} catch {
+					return {};
+				}
+			})();
+			const sessionMeta = snap ? (({ fingerprint: _fp, ...rest }) => rest)(snap.meta) : null;
+			const manifest: ProfileManifest = {
+				version: 1,
+				profileId: profile.id,
+				name: profile.name,
+				diskName: profile.diskName,
+				distro: isCurrent ? (distro?.name ?? savedSettings.distro ?? null) : (savedSettings.distro ?? null),
+				distroUrl: isCurrent ? (distro?.url ?? null) : (snap?.meta.distro?.url ?? null),
+				exportedAt: Date.now(),
+				settings: savedSettings,
+				hasDisk: true,
+				...(diskUid ? { diskUid } : {}),
+				...(typeof diskGen === "number" ? { diskGen } : {}),
+				session: sessionMeta,
+			};
+			return { manifest, disk: disk.bytes, snapshot: snap?.bytes ?? null };
+		} finally {
+			if (held) await continueHeld();
+		}
+	};
+	KW.profiles = createLocalBrowserStorage({
+		tryLockDisk: async (targetDiskName) => {
+			if (targetDiskName === diskName && diskLock?.held) return () => {};
+			const l = await acquireDiskLock(targetDiskName);
+			return l.held ? (l.release ?? (() => {})) : null;
+		},
+		deleteDisk: async (targetDiskName) => {
+			if (targetDiskName === diskName) await takeOverData();
+			const results = await Promise.allSettled([
+				resetOpfsDataDisk(targetDiskName),
+				resetDataDisk({ name: targetDiskName }),
+			]);
+			const errs = results
+				.filter((r): r is PromiseRejectedResult => r.status === "rejected")
+				.filter((r) => (r.reason as Error | undefined)?.name !== "NotFoundError");
+			if (errs.length > 0) throw errs[0]!.reason;
+		},
+		deleteSnapshotDb: (targetId) => deleteSessionDb(targetId),
+		exportDisk: (profile, includeSnapshot) => exportActiveOrStoredDisk(profile, includeSnapshot),
+		exportPayload: (profile, includeSnapshot) => buildBackupPayload(profile, includeSnapshot),
+		readSnapshot: (targetId) => loadSessionRaw(targetId),
+		importDisk: async (targetDiskName, bytes, preserveIdentity) => {
+			let backend = dataBackend();
+			if (targetDiskName === diskName && (vm || data?.disk)) {
+				await takeOverData();
+			} else if (targetDiskName !== diskName) {
+				const st = await dataStores(targetDiskName);
+				backend = st.opfs.complete ? "opfs" : (st.idb.exists && st.idb.complete && !st.idb.fenced ? "idb" : backend);
+			}
+			if (backend === "opfs") {
+				await runDataJob({ op: "import", name: targetDiskName, bytes, preserveIdentity }, { log: dataLog });
+			} else {
+				await importDataDisk(bytes, { name: targetDiskName, preserveIdentity, log: dataLog });
+			}
+		},
+		writeSnapshot: (targetId, bytes, meta) => saveSessionRaw(bytes, meta, targetId),
+		clearSnapshot: (targetId) => clearSession(undefined, targetId),
+	});
+	const driveClient = () => new GoogleDriveBackupClient({ getToken: async (o) => (await getAccessToken(o)).accessToken });
+	KW.backupToDrive = async (opts = {}) => {
+		const { manifest, disk, snapshot } = await buildBackupPayload(activeProfile, Boolean(opts.includeSnapshot));
+		const saved = await driveClient().saveBackup(manifest, disk, snapshot, (step) => ui.hostLog(`[host] drive backup: ${step}`));
+		ui.hostLog(`[host] drive backup: saved "${manifest.name}" (${fmtSize(disk.byteLength)} disk${snapshot ? `, ${fmtSize(snapshot.byteLength)} session` : ""})`);
+		return saved;
+	};
+	KW.restoreFromDrive = async (summary, opts = {}) => {
+		const decoded = await driveClient().loadBackup(summary, (step) => ui.hostLog(`[host] drive restore: ${step}`));
+		if (decoded.manifest.profileId !== summary.profileId) {
+			throw new Error("Drive backup manifest profileId does not match the selected backup entry");
+		}
+		const targetProfileId = opts.asNewProfile ? undefined : (
+			(await KW.profiles!.list()).some((p) => p.id === summary.profileId) ? summary.profileId : undefined
+		);
+		return KW.profiles!.importDecodedArchive!(decoded, { targetProfileId, name: decoded.manifest.name });
 	};
 
 	// --- terminal -------------------------------------------------------------
@@ -1015,11 +1171,16 @@ export function start(): void {
 		const elsewhere = otherTab && meta.devices.data ? "the data disk is open in another tab" : null;
 		// A data disk that changed since can never resume it: forget it then.
 		const stale = !elsewhere && inlineDisks ? snapshotDiskMismatch(meta.disks, inlineDisks) : null;
-		const why = sessionMismatch(meta, kernelUrl, sessionDevicesFor(meta), distroRef) ?? elsewhere ?? stale;
+		const mismatch = sessionMismatchDetail(meta, kernelUrl, sessionDevicesFor(meta), distroRef);
+		const why = mismatch?.reason ?? elsewhere ?? stale;
 		if (why) {
 			ui.check("session", "Suspended session", "info", `${label}; not resumed`, why);
 			ui.hostLog(`[host] suspended session (${label}) not offered: ${why}`);
-			if (stale) await clearSession().catch(() => {});
+			const plainMismatch = !elsewhere && resumeRequest !== "fresh" && !hasUrlOverride();
+			if (stale || plainMismatch) {
+				await clearSession(undefined, profileId).catch(() => {});
+				if (!elsewhere) ui.toast(`Couldn't resume saved session: ${why}. Started fresh with your saved files.`);
+			}
 			return null;
 		}
 		const choice = resumeChoice(resumeRequest, meta.devices.data);
@@ -1032,16 +1193,16 @@ export function start(): void {
 		const on = smp ? `, ${cpusText(cfg.cpus)}` : "";
 		if (choice === "ask" && !await ui.ask({ title: "resume", msg: `Resume the session suspended ${agoSince(meta.saved)} (${fmtMiB(meta.bytes)}, ${meta.memoryMiB} MiB of memory${on})? Boot fresh discards it: a fresh boot changes the data disk.`, ok: "Resume", cancel: "Boot fresh" })) {
 			ui.hostLog(`[host] suspended session (${label}): booting fresh instead, discarded`);
-			await clearSession().catch(() => {});
+			await clearSession(undefined, profileId).catch(() => {});
 			return null;
 		}
 		try {
-			const snap = await loadSession();
+			const snap = await loadSession(profileId);
 			adoptSessionGl(meta);
 			return { snap, meta };
 		} catch (e) {
 			warn(`Could not read the suspended session: ${(e as Error)?.message ?? e}`);
-			await clearSession().catch(() => {});
+			await clearSession(undefined, profileId).catch(() => {});
 			return null;
 		}
 	}
@@ -1136,12 +1297,12 @@ export function start(): void {
 					saved, kernelUrl, devices: sessionDevices(), screen: screenTail.text(), worker: cfg.worker, distro: distroRef, preview: previewState(),
 					// The terminals' sessions, detached by the restore (wterms.ts), and the current terminal (the record's names stay: saved sessions load).
 					windows: terminals.saved(snap.ttys ?? []), win: currentTerminal(),
-				}, signal);
+				}, signal, profileId);
 				wrote = true;
 				tStored = performance.now() - t0;
 				// Committed only after the snapshot was given up (the timeout): the machine runs on past it.
 				if (signal.aborted) {
-					await clearSession(saved).catch(() => { strandedSaved = saved; });
+					await clearSession(saved, profileId).catch(() => { strandedSaved = saved; });
 					throw signal.reason;
 				}
 				// Stored: a page killed while held resumes it on its next load, quietly.
@@ -1169,7 +1330,7 @@ export function start(): void {
 			return { bytes, ms: performance.now() - t0 };
 		} catch (e) {
 			// Written, but given up after all (the commit's timeout came first): the machine runs on past it, so it is not this machine's.
-			if (wrote && e instanceof SnapshotCommitError) await clearSession(saved).catch(() => { strandedSaved = saved; });
+			if (wrote && e instanceof SnapshotCommitError) await clearSession(saved, profileId).catch(() => { strandedSaved = saved; });
 			if (ended()) throw e;
 			// Refused before the copy (a task did not park, I/O in flight), or not stored: it runs on.
 			suspending = null;
@@ -1210,7 +1371,7 @@ export function start(): void {
 			ui.check("autosuspend", "Suspend in the background", "pass", `held for ${was}, continued ${new Date().toLocaleTimeString()}`, "the machine went on where it was; the session saved for it was deleted");
 		}
 		strandedSaved = h.saved; // this machine's own until it is gone
-		void clearSession(h.saved).then(() => { if (strandedSaved === h.saved) strandedSaved = null; },
+		void clearSession(h.saved, profileId).then(() => { if (strandedSaved === h.saved) strandedSaved = null; },
 			(e: unknown) => ui.hostLog(`[host] ${byHand ? "pause" : "auto-suspend"}: deleting the held session failed (${(e as Error)?.message ?? e}); a later suspend replaces it`));
 		return true;
 	}
@@ -1259,7 +1420,7 @@ export function start(): void {
 			if (otherTab) throw new AutoSuspendSkip("this tab runs without the data disk, which another tab has");
 			if (smp && vm && vm.stats().cpus !== cfg.cpus) throw new AutoSuspendSkip(`the SMP kernel runs on ${vm.stats().cpus} of ${cfg.cpus} CPUs here`);
 			// Both at once: a hidden page may have only seconds to run.
-			const [kept, est] = await Promise.all([sessionInfo().catch(() => null), navigator.storage?.estimate?.().catch(() => undefined)]);
+			const [kept, est] = await Promise.all([sessionInfo(profileId).catch(() => null), navigator.storage?.estimate?.().catch(() => undefined)]);
 			// A session kept from before (the load after Reboot keeps one) would be replaced: only Suspend by hand does that.
 			// Not this machine's own record (resumed from, or left by a save given up whose removal failed).
 			if (kept && kept.saved !== resumedSaved && kept.saved !== strandedSaved)
@@ -1465,6 +1626,10 @@ export function start(): void {
 		if (why) {
 			ui.check("session", "Suspended session", "info", `${label}; not resumed`, why);
 			ui.hostLog(`[host] suspended session (${label}) not offered: ${why}`);
+			if (resumeRequest !== "fresh" && !(otherTab && meta.devices.data) && !hasUrlOverride()) {
+				await clearSession(undefined, profileId).catch(() => {});
+				ui.toast(`Couldn't resume saved session: ${why}. Started fresh with your saved files.`);
+			}
 			return false;
 		}
 		const m = cfg.cpus;
@@ -1473,11 +1638,16 @@ export function start(): void {
 			const msg = `the session suspended ${agoSince(meta.saved)} runs on ${cpusText(n)}, which this page cannot start now (${blocked})`;
 			ui.check("session", "Suspended session", "warn", `${label}; not resumed`, msg);
 			ui.hostLog(`[host] suspended session (${label}) not offered: ${msg}`);
+			if (resumeRequest !== "fresh" && !(otherTab && meta.devices.data) && !hasUrlOverride()) {
+				await clearSession(undefined, profileId).catch(() => {});
+				ui.toast(`Couldn't resume saved session: ${msg}. Started fresh with your saved files.`);
+				return false;
+			}
 			if (meta.devices.data) {
 				if (!await ui.ask({ title: "resume", msg: `The session suspended ${agoSince(meta.saved)} runs on ${cpusText(n)}, which this page cannot start now (${blocked}). Booting on ${cpusText(m)} discards it: that boot changes the data disk.`, ok: `Boot on ${cpusText(m)}`, cancel: "Keep it" }))
 					return keepSession(`the session suspended ${agoSince(meta.saved)} needs ${cpusText(n)} (${blocked})`);
 				ui.hostLog(`[host] suspended session (${label}): booting on ${cpusText(m)} instead, discarded`);
-				await clearSession().catch(() => {});
+				await clearSession(undefined, profileId).catch(() => {});
 				return false;
 			}
 			warn(`Not resuming the session suspended ${agoSince(meta.saved)}: it runs on ${cpusText(n)}, which this page cannot start now (${blocked}); it is kept`);
@@ -1488,7 +1658,7 @@ export function start(): void {
 		if (!resumeAsked && !await ui.ask({ title: "resume", msg: `Resume the session suspended ${agoSince(meta.saved)} (${fmtMiB(meta.bytes)}, ${meta.memoryMiB} MiB of memory)? It resumes on ${cpusText(n)}, as it was saved.${dataNote}`, ok: `Resume on ${cpusText(n)}`, cancel: `Boot on ${cpusText(m)}` })) {
 			ui.hostLog(`[host] suspended session (${label}): booting on ${cpusText(m)} instead`);
 			ui.check("session", "Suspended session", "info", `${label}; not resumed`, `booted on ${cpusText(m)} instead${meta.devices.data ? " (discarded: the data disk changes)" : ""}`);
-			if (meta.devices.data) await clearSession().catch(() => {});
+			if (meta.devices.data) await clearSession(undefined, profileId).catch(() => {});
 			return false;
 		}
 		const reason = `resuming the session suspended ${agoSince(meta.saved)}, which runs on ${cpusText(n)}`;
@@ -1788,7 +1958,28 @@ export function start(): void {
 			? openDistroDisk(distro.url, { log: (m) => { console.log(m); ui.hostLog(m); } }).then((d) => ({ d, ms: performance.now() - tDistro }))
 			: null;
 		distroOpening?.catch(() => {}); // awaited below
-		const session = sessionInfo();
+		if (KW.pendingDriveRestore) {
+			const pending = KW.pendingDriveRestore;
+			KW.pendingDriveRestore = null;
+			try {
+				ui.bootStep("Restoring backup from Google Drive");
+				// Restore from the pre-boot LoginGate as a new profile unless it doesn't collide, avoiding silent overwrite of default/kwdata.
+				const exists = (await KW.profiles!.list()).some((p) => p.id === pending.profileId);
+				const restored = await KW.restoreFromDrive!(pending, { asNewProfile: exists });
+				if (restored.snapshotSkipReason) ui.toast(`Restored files for "${restored.profile.name}". Skipped session snapshot: ${restored.snapshotSkipReason}`);
+				else ui.toast(`Restored backup "${restored.profile.name}" from Google Drive`);
+				KW.profiles!.setActiveId(restored.profile.id);
+				const u = new URL(location.href);
+				u.searchParams.set("profile", restored.profile.id);
+				allowLeave();
+				location.replace(u);
+				return;
+			} catch (e) {
+				warn(`Could not restore Drive backup "${pending.name}": ${(e as Error)?.message ?? e}`);
+				ui.toast(`Drive restore failed: ${(e as Error)?.message ?? e}`);
+			}
+		}
+		const session = sessionInfo(profileId);
 		session.catch(() => {});
 		if (resumeRequest === null && quietResume) {
 			// A plain load: quiet only if there is a session it can resume as it is (offerResume() decides for good,
@@ -1812,7 +2003,7 @@ export function start(): void {
 			const est = await navigator.storage?.estimate?.().catch(() => undefined);
 			let cap = dataSizeCap(est);
 			if (cfg.dataSizeGiB > cap && cfg.data) {
-				const saved = await dataDiskInfo({ backend: cfg.datastore, bytes: true }).catch(() => null);
+				const saved = await dataDiskInfo({ name: diskName, backend: cfg.datastore, bytes: true }).catch(() => null);
 				cap = dataSizeCap(est, saved?.bytes ?? 0, saved?.size ? Math.floor(saved.size / 1073741824) : 0);
 			}
 			const gib = Math.min(cfg.dataSizeGiB, cap);
@@ -2035,8 +2226,8 @@ export function start(): void {
 				// that fails to start meanwhile leaves the disk, and so the session, as saved.
 				if (resumed && sessionCpus(resume.meta) > 1) {
 					const saved = resume.meta.saved;
-					void vm.exec("/bin/sh", ["-c", ":"]).then(() => clearSession(saved)).catch(() => {});
-				} else await clearSession().catch(() => {});
+					void vm.exec("/bin/sh", ["-c", ":"]).then(() => clearSession(saved, profileId)).catch(() => {});
+				} else await clearSession(undefined, profileId).catch(() => {});
 			} else vm = await create();
 		} catch (e) {
 			kernelStarting = false;

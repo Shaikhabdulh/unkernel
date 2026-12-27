@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Settings -> Session controls for multi-user profiles, portable local backups
+// (.kwsparse.gz / .kwprofile), and backup-only Google Drive sync.
+import { useCallback, useEffect, useRef, useState } from "react";
+import { fetchAuthStatus, getAccessToken, logoutGoogle, startGoogleLogin } from "../auth-client.ts";
+import { allowLeave } from "../autosuspend.ts";
+import { GoogleDriveBackupClient, type DriveBackupSummary } from "../drive-backup.ts";
+import { KW } from "../kw.ts";
+import { DEFAULT_PROFILE_ID, type ProfileRecord } from "../profiles.ts";
+import { H3 } from "./AppShell.tsx";
+
+const fmtBytes = (n: number): string => {
+	if (n < 1024) return `${n} B`;
+	if (n < 1048576) return `${(n / 1024).toFixed(1)} KiB`;
+	return `${(n / 1048576).toFixed(1)} MiB`;
+};
+
+function downloadBlob(blob: Blob, filename: string): void {
+	const a = document.createElement("a");
+	a.href = URL.createObjectURL(blob);
+	a.download = filename;
+	document.body.append(a);
+	a.click();
+	a.remove();
+	setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+export function SessionProfiles() {
+	const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
+	const [activeId, setActiveId] = useState<string>(DEFAULT_PROFILE_ID);
+	const [newName, setNewName] = useState("");
+	const [includeSnap, setIncludeSnap] = useState(false);
+	const [importAsNew, setImportAsNew] = useState(true);
+	const [busy, setBusy] = useState<string | null>(null);
+	const [note, setNote] = useState<string | null>(null);
+	const [backups, setBackups] = useState<DriveBackupSummary[]>([]);
+	const [authConfigured, setAuthConfigured] = useState<boolean>(Boolean(KW.authConfigured));
+	const [userEmail, setUserEmail] = useState<string | null>(KW.authUser?.email ?? null);
+	const fileRef = useRef<HTMLInputElement>(null);
+
+	const refreshProfiles = useCallback(async () => {
+		if (!KW.profiles) return;
+		setActiveId(KW.profiles.getActiveId());
+		setProfiles(await KW.profiles.list());
+	}, []);
+
+	const refreshDrive = useCallback(async () => {
+		if (KW.authConfigured === undefined) {
+			const st = await fetchAuthStatus();
+			KW.authConfigured = st.configured;
+			setAuthConfigured(st.configured);
+			if (st.signedIn && st.user && !KW.authUser) KW.authUser = st.user;
+		} else {
+			setAuthConfigured(KW.authConfigured);
+		}
+		if (!KW.authConfigured || !KW.authUser) { setBackups([]); setUserEmail(null); return; }
+		setUserEmail(KW.authUser.email);
+		try {
+			const client = new GoogleDriveBackupClient({ getToken: async (o) => (await getAccessToken(o)).accessToken });
+			setBackups(await client.listBackups());
+		} catch (e) {
+			setNote(`Drive: ${(e as Error)?.message ?? e}`);
+		}
+	}, []);
+
+	useEffect(() => {
+		void refreshProfiles();
+		void refreshDrive();
+	}, [refreshProfiles, refreshDrive]);
+
+	const switchProfile = async (id: string) => {
+		if (!KW.profiles) return;
+		setBusy("Switching…");
+		try {
+			await KW.sync?.();
+			KW.profiles.setActiveId(id);
+			const u = new URL(location.href);
+			u.searchParams.set("profile", id);
+			allowLeave();
+			location.assign(u);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const createProfile = async () => {
+		if (!KW.profiles || !newName.trim()) return;
+		setBusy("Creating…");
+		try {
+			const rec = await KW.profiles.create(newName);
+			setNewName("");
+			setNote(`Created profile "${rec.name}".`);
+			await refreshProfiles();
+		} catch (e) {
+			setNote(`Create failed: ${(e as Error)?.message ?? e}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const renameProfile = async (p: ProfileRecord) => {
+		if (!KW.profiles) return;
+		const next = prompt(`Rename profile "${p.name}":`, p.name);
+		if (!next || !next.trim()) return;
+		try {
+			await KW.profiles.rename(p.id, next);
+			await refreshProfiles();
+		} catch (e) {
+			setNote(`Rename failed: ${(e as Error)?.message ?? e}`);
+		}
+	};
+
+	const deleteProfile = async (p: ProfileRecord) => {
+		if (!KW.profiles || p.id === DEFAULT_PROFILE_ID) return;
+		if (!confirm(`Delete profile "${p.name}" and its /data disk? This cannot be undone.`)) return;
+		setBusy("Deleting…");
+		try {
+			await KW.profiles.remove(p.id);
+			setNote(`Deleted profile "${p.name}".`);
+			if (p.id === activeId) {
+				const u = new URL(location.href);
+				u.searchParams.delete("profile");
+				allowLeave();
+				location.assign(u);
+				return;
+			}
+			await refreshProfiles();
+		} catch (e) {
+			setNote(`Delete failed: ${(e as Error)?.message ?? e}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const exportLocal = async () => {
+		if (!KW.profiles) return;
+		setBusy(includeSnap ? "Exporting archive…" : "Exporting disk…");
+		setNote(null);
+		try {
+			const blob = await KW.profiles.exportArchive(activeId, { includeSnapshot: includeSnap });
+			const ext = includeSnap ? "kwprofile" : "kwsparse.gz";
+			const cur = profiles.find((p) => p.id === activeId)?.diskName ?? "kwdata";
+			const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+			downloadBlob(blob, `${cur}-${stamp}.${ext}`);
+			setNote(`Exported ${fmtBytes(blob.size)} (.${ext}).`);
+		} catch (e) {
+			setNote(`Export failed: ${(e as Error)?.message ?? e}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const importLocal = async (file: File) => {
+		if (!KW.profiles) return;
+		setBusy("Importing…");
+		setNote(null);
+		try {
+			const res = await KW.profiles.importArchive(file, importAsNew ? {} : { targetProfileId: activeId });
+			const skipped = res.snapshotSkipReason ? ` Skipped live snapshot: ${res.snapshotSkipReason}.` : "";
+			setNote(`Imported "${res.profile.name}".${skipped}`);
+			await refreshProfiles();
+			if (!importAsNew && res.profile.id === activeId) {
+				allowLeave();
+				location.reload();
+			}
+		} catch (e) {
+			const extra = !importAsNew ? " If the active disk was detached, reload the page." : "";
+			setNote(`Import failed: ${(e as Error)?.message ?? e}.${extra}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const saveToDrive = async () => {
+		if (!KW.backupToDrive) return;
+		setBusy("Saving to Google Drive…");
+		setNote(null);
+		try {
+			const saved = await KW.backupToDrive({ includeSnapshot: includeSnap });
+			setNote(`Saved "${saved.name}" to Google Drive (${fmtBytes(saved.diskBytes)} disk${saved.snapshotBytes ? ` + ${fmtBytes(saved.snapshotBytes)} session` : ""}).`);
+			await refreshDrive();
+		} catch (e) {
+			setNote(`Drive backup failed: ${(e as Error)?.message ?? e}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const restoreFromDrive = async (summary: DriveBackupSummary) => {
+		if (!KW.restoreFromDrive) return;
+		setBusy("Restoring from Google Drive…");
+		setNote(null);
+		try {
+			const res = await KW.restoreFromDrive(summary, { asNewProfile: importAsNew });
+			const skipped = res.snapshotSkipReason ? ` Skipped live snapshot: ${res.snapshotSkipReason}.` : "";
+			setNote(`Restored "${res.profile.name}" from Drive.${skipped}`);
+			await refreshProfiles();
+			if (res.profile.id === activeId) {
+				allowLeave();
+				location.reload();
+			}
+		} catch (e) {
+			setNote(`Drive restore failed: ${(e as Error)?.message ?? e}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const signIn = () => {
+		if (!confirm("Redirecting to Google will leave this running page. Unsaved changes in /tmp will be lost. Continue?")) return;
+		try { sessionStorage.removeItem("kw-auth-mode"); } catch {}
+		startGoogleLogin(location.pathname + location.search);
+	};
+
+	const signOut = async () => {
+		await logoutGoogle();
+		try { sessionStorage.removeItem("kw-auth-mode"); } catch {}
+		KW.authUser = null;
+		setUserEmail(null);
+		setBackups([]);
+		setNote("Signed out of Google.");
+	};
+
+	return (
+		<div className="mt-5 flex flex-col gap-5">
+			{note && <p role="status" className="border-l-2 border-accent pl-3 text-[12px] text-fg">{note}</p>}
+
+			<div>
+				<H3>Profiles</H3>
+				<p className="mb-2 text-[12px] text-muted">
+					Each profile has its own isolated <code>/data</code> disk, snapshot, and settings. Two profiles can run side by side in separate tabs.
+				</p>
+				<ul className="mb-3 flex flex-col gap-1.5">
+					{profiles.map((p) => {
+						const isActive = p.id === activeId;
+						const tabUrl = new URL(location.href);
+						tabUrl.searchParams.set("profile", p.id);
+						return (
+							<li key={p.id} className="flex flex-wrap items-center gap-2 rounded-md border border-line px-2.5 py-1.5">
+								<span className="text-[12.5px] font-medium text-fg" title={`Disk: ${p.diskName}`}>{p.name}</span>
+								{isActive && <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10.5px] text-accent">active</span>}
+								<span className="mr-auto text-[11px] text-faint">{p.diskName}</span>
+								{!isActive && <button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void switchProfile(p.id)}>Switch</button>}
+								<a className="btn btn-sm" href={tabUrl.toString()} target="_blank" rel="noreferrer">New tab</a>
+								<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void renameProfile(p)}>Rename</button>
+								<button type="button" className="btn btn-sm" disabled={!!busy || p.id === DEFAULT_PROFILE_ID} onClick={() => void deleteProfile(p)}>Delete</button>
+							</li>
+						);
+					})}
+				</ul>
+				<div className="flex gap-2">
+					<input
+						type="text"
+						value={newName}
+						onChange={(e) => setNewName(e.currentTarget.value)}
+						placeholder="New profile name"
+						className="field h-8 min-w-0 flex-1 px-2.5 text-[12.5px]"
+					/>
+					<button type="button" className="btn btn-sm" disabled={!!busy || !newName.trim()} onClick={() => void createProfile()}>New profile</button>
+				</div>
+			</div>
+
+			<div>
+				<H3>Portable backups</H3>
+				<p className="mb-2 text-[12px] text-muted">
+					<code>.kwsparse.gz</code> works across any machine, CPU count, or kernel release. A live session snapshot only resumes on the exact same profile, release, and settings (and is safely skipped otherwise).
+				</p>
+				<label className="mb-2 flex cursor-pointer items-center gap-2 text-[12px] text-muted">
+					<input type="checkbox" checked={includeSnap} onChange={(e) => setIncludeSnap(e.currentTarget.checked)} />
+					Include running session (this device/release only)
+				</label>
+				<label className="mb-3 flex cursor-pointer items-center gap-2 text-[12px] text-muted">
+					<input type="checkbox" checked={importAsNew} onChange={(e) => setImportAsNew(e.currentTarget.checked)} />
+					Import/restore as a new profile (safest; never overwrites current data)
+				</label>
+				<div className="flex flex-wrap gap-2">
+					<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void exportLocal()}>
+						{includeSnap ? "Export .kwprofile" : "Export .kwsparse.gz"}
+					</button>
+					<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => { if (fileRef.current) { fileRef.current.value = ""; fileRef.current.click(); } }}>
+						Import backup…
+					</button>
+					<input
+						ref={fileRef}
+						type="file"
+						accept=".kwprofile,.gz,.kwsparse,application/gzip,application/octet-stream"
+						hidden
+						onChange={(e) => { const f = e.currentTarget.files?.[0]; if (f) void importLocal(f); }}
+					/>
+				</div>
+			</div>
+
+			<div>
+				<H3>Google Drive sync</H3>
+				{!authConfigured ? (
+					<p className="text-[12px] text-faint">Google OAuth is not configured on this server. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, and SESSION_COOKIE_SECRET to enable Drive backups.</p>
+				) : !userEmail ? (
+					<div className="flex flex-wrap items-center gap-2">
+						<button type="button" className="btn btn-primary btn-sm" onClick={signIn}>Sign in with Google</button>
+						<span className="text-[11.5px] text-faint">Saves backups privately in your Drive app folder.</span>
+					</div>
+				) : (
+					<div className="flex flex-col gap-2.5">
+						<div className="flex flex-wrap items-center gap-2 text-[12px]">
+							<span className="text-fg">Signed in as <strong>{userEmail}</strong></span>
+							<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void saveToDrive()}>Save to Drive</button>
+							<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void refreshDrive()}>Refresh</button>
+							<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void signOut()}>Sign out</button>
+						</div>
+						{backups.length > 0 && (
+							<ul className="flex flex-col gap-1.5">
+								{backups.map((b) => (
+									<li key={b.profileId} className="flex flex-wrap items-center gap-2 rounded-md border border-line px-2.5 py-1.5">
+										<span className="text-[12.5px] font-medium text-fg">{b.name}</span>
+										<span className="mr-auto text-[11px] text-faint">
+											{b.distro ? `${b.distro} · ` : ""}{fmtBytes(b.diskBytes)}
+											{b.snapshotBytes > 0 ? ` + ${fmtBytes(b.snapshotBytes)} session` : ""}
+										</span>
+										<button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void restoreFromDrive(b)}>Restore</button>
+									</li>
+								))}
+							</ul>
+						)}
+					</div>
+				)}
+			</div>
+		</div>
+	);
+}

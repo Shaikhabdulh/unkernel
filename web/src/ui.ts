@@ -27,23 +27,34 @@ export type StageState = "pending" | "active" | "done" | "fail" | "skip";
  * (autosuspend.ts resumeChoice()). A plain load resumes a session it can
  * too. Every resume is quiet and ends in the same toast (boot.ts).
  */
+import { activeProfileId } from "./profiles.ts";
 const RESUME_KEY = "kw-resume";
+const RESUME_PROFILE_KEY = "kw-resume-profile";
 /**
  * Resume on this tab's next load. `auto`: after a suspend in the background
  * (boot.ts; a reload after the browser discarded the tab resumes too).
  */
 export function setResumeRequest(auto = false): void {
-	try { sessionStorage.setItem(RESUME_KEY, auto ? RESUME_AUTO : RESUME_BY_HAND); } catch { /* a plain load, which resumes it too */ }
+	try {
+		sessionStorage.setItem(RESUME_KEY, auto ? RESUME_AUTO : RESUME_BY_HAND);
+		sessionStorage.setItem(RESUME_PROFILE_KEY, activeProfileId());
+	} catch { /* a plain load, which resumes it too */ }
 }
 /** Do not resume on the next load after all (boot.ts: a held machine went on, so its saved session is stale). */
 export function clearResumeRequest(): void {
-	try { sessionStorage.removeItem(RESUME_KEY); } catch { /* nothing set */ }
+	try {
+		sessionStorage.removeItem(RESUME_KEY);
+		sessionStorage.removeItem(RESUME_PROFILE_KEY);
+	} catch { /* nothing set */ }
 }
 /** What the last load asked of this one, read once (boot.ts): "auto", "hand", "fresh" or null. */
 export function takeResumeRequest(): ResumeRequest {
 	try {
 		const v = sessionStorage.getItem(RESUME_KEY);
+		const p = sessionStorage.getItem(RESUME_PROFILE_KEY);
 		sessionStorage.removeItem(RESUME_KEY);
+		sessionStorage.removeItem(RESUME_PROFILE_KEY);
+		if (p && p !== activeProfileId()) return null;
 		return resumeRequestKind(v);
 	} catch {
 		return null;
@@ -51,7 +62,11 @@ export function takeResumeRequest(): ResumeRequest {
 }
 /** The same without taking it (the boot indicator, before boot.ts runs). */
 function peekResumeRequest(): ResumeRequest {
-	try { return resumeRequestKind(sessionStorage.getItem(RESUME_KEY)); } catch { return null; }
+	try {
+		const p = sessionStorage.getItem(RESUME_PROFILE_KEY);
+		if (p && p !== activeProfileId()) return null;
+		return resumeRequestKind(sessionStorage.getItem(RESUME_KEY));
+	} catch { return null; }
 }
 /** Reload and resume (boot.ts reads RESUME_KEY once); `auto`: after a suspend in the background. */
 function reloadToResume(auto: boolean): void {
@@ -727,7 +742,10 @@ export function createUi(cfg: Config) {
 		const go = () => {
 			// A boot from scratch: not the resume a background suspend asked for (setResumeRequest()), nor the one a
 			// plain load does (boot.ts: a saved session is kept, or with a data disk asked about), and no question on leaving.
-			try { sessionStorage.setItem(RESUME_KEY, RESUME_FRESH); } catch {}
+			try {
+				sessionStorage.setItem(RESUME_KEY, RESUME_FRESH);
+				sessionStorage.setItem(RESUME_PROFILE_KEY, activeProfileId());
+			} catch {}
 			allowLeave();
 			if (u.href === location.href) location.reload();
 			else location.assign(u);

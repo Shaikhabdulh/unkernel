@@ -12,9 +12,13 @@
 // a migration or an import the kernel worker must not have the OPFS disk
 // open (before the boot, or after detachDisk()); the page holds the one-tab
 // lock for all of them.
-import { clearMovedDataDisk, importDataDisk, migrateDataDisk } from "../../js/web/disk.ts";
+import { clearMovedDataDisk, exportStoredDataDisk, importDataDisk, migrateDataDisk } from "../../js/web/disk.ts";
 
-export type DataJob = { op: "migrate" } | { op: "import"; bytes: Uint8Array } | { op: "clear-moved" };
+export type DataJob =
+	| { op: "migrate"; name?: string }
+	| { op: "import"; name?: string; bytes: Uint8Array; preserveIdentity?: { uid: string; gen: number } }
+	| { op: "clear-moved"; name?: string }
+	| { op: "export"; name?: string; backend: "idb" | "opfs" };
 
 export type DataJobMessage =
 	| { t: "progress"; done: number; total: number }
@@ -30,9 +34,10 @@ const scope = globalThis as unknown as {
 
 async function run(job: DataJob): Promise<unknown> {
 	const log = (msg: string) => scope.postMessage({ t: "log", msg });
-	if (job.op === "migrate") return migrateDataDisk({ log, onProgress: ({ done, total }) => scope.postMessage({ t: "progress", done, total }) });
-	if (job.op === "clear-moved") return clearMovedDataDisk({ log, onProgress: (done) => scope.postMessage({ t: "progress", done, total: 0 }) });
-	return importDataDisk(job.bytes, { backend: "opfs", log });
+	if (job.op === "migrate") return migrateDataDisk({ name: job.name, log, onProgress: ({ done, total }) => scope.postMessage({ t: "progress", done, total }) });
+	if (job.op === "clear-moved") return clearMovedDataDisk({ name: job.name, log, onProgress: (done) => scope.postMessage({ t: "progress", done, total: 0 }) });
+	if (job.op === "export") return exportStoredDataDisk({ name: job.name, backend: job.backend, log });
+	return importDataDisk(job.bytes, { name: job.name, backend: "opfs", preserveIdentity: job.preserveIdentity, log });
 }
 
 scope.addEventListener("message", (e) => {

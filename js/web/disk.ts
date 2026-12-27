@@ -6,7 +6,7 @@
 // OPFS extent files: core/opfs-disk.ts, web/opfs.ts).
 import { BaseDisk, CowDisk, HttpBase, SparseBase, ZeroBase, type OverlayStore, type StoreIndex } from "../core/block.ts";
 import { DistroDisk } from "../core/distro.ts";
-import { decodeKwsparse, gunzipIfNeeded, isZeroBlock, type KwsparseImage } from "../core/kwsparse.ts";
+import { decodeKwsparse, gunzipIfNeeded, isZeroBlock, kwsparseHeader, type KwsparseImage } from "../core/kwsparse.ts";
 import { OPFS_EXTENT, OpfsDisk, type OpfsDiskDir } from "../core/opfs-disk.ts";
 import { OpfsUnavailableError, opfsDiskBlocker, opfsDiskDir, readOpfsHeader, removeOpfsDisk } from "./opfs.ts";
 
@@ -203,9 +203,10 @@ export class IdbStore implements OverlayStore {
 		});
 	}
 
-	/** One transaction: replace everything with these blocks and mark the store initialized (a new uid, generation 0). Returns the uid. */
-	async seed(entries: Iterable<[number, Uint8Array]>, identity: string): Promise<string> {
-		const uid = newUid();
+	/** One transaction: replace everything with these blocks and mark the store initialized (new uid and generation 0 unless `preserveIdentity` is given). Returns the uid. */
+	async seed(entries: Iterable<[number, Uint8Array]>, identity: string, preserveIdentity?: { uid: string; gen: number }): Promise<string> {
+		const uid = preserveIdentity?.uid ?? newUid();
+		const gen = preserveIdentity?.gen ?? 0;
 		await this.#run(["blocks", "meta"], "readwrite", (tx) => {
 			const s = tx.objectStore("blocks"), meta = tx.objectStore("meta");
 			s.clear();
@@ -213,7 +214,8 @@ export class IdbStore implements OverlayStore {
 			meta.put(identity, "identity");
 			meta.put(true, "initialized");
 			meta.put(uid, "uid");
-			meta.delete("gen");
+			if (preserveIdentity) meta.put(gen, "gen");
+			else meta.delete("gen");
 			meta.delete("reset");
 		});
 		return uid;
@@ -641,7 +643,14 @@ async function warnOtherVersions(name: string, version: string, log: (msg: strin
  * The disk must not be attached (or be detached, followed by a reload).
  * With backend "opfs" this runs only in a dedicated worker (OpenDataDiskOptions).
  */
-export async function importDataDisk(bytes: Uint8Array | ArrayBuffer, { name = DATA_DISK_NAME, version = DATA_DISK_VERSION, size, log, backend = "idb", waitMs, dir }: DataDiskNameOptions & { size?: number; waitMs?: number } = {}): Promise<{ size: number; blocks: number }> {
+export async function importDataDisk(
+	bytes: Uint8Array | ArrayBuffer,
+	{ name = DATA_DISK_NAME, version = DATA_DISK_VERSION, size, log, backend = "idb", waitMs, dir, preserveIdentity }: DataDiskNameOptions & {
+		size?: number;
+		waitMs?: number;
+		preserveIdentity?: { uid: string; gen: number };
+	} = {},
+): Promise<{ size: number; blocks: number }> {
 	const img = decodeKwsparse(await gunzipIfNeeded(bytes));
 	if (img.blockSize !== BLOCK) throw new Error(`block size ${img.blockSize}, need ${BLOCK}`);
 	if (size !== undefined && img.size !== size)
@@ -650,18 +659,57 @@ export async function importDataDisk(bytes: Uint8Array | ArrayBuffer, { name = D
 	if (backend === "opfs") {
 		const disk = await openOpfsDisk(name, version, { dir, log, waitMs });
 		try {
-			await disk.format({ identity, size: img.size, image: img, origin: "imported" });
+			await disk.format({
+				identity,
+				size: img.size,
+				image: img,
+				origin: "imported",
+				...(preserveIdentity ? { uid: preserveIdentity.uid, gen: preserveIdentity.gen } : {}),
+			});
+			return { size: img.size, blocks: img.indices.length };
 		} finally {
 			disk.close();
 		}
-		return { size: img.size, blocks: img.indices.length };
 	}
 	try {
-		await store.seed(img.indices.map((b, i) => [b, img.block(i).slice()]), identity);
+		await store.seed(img.indices.map((b, i) => [b, img.block(i).slice()]), identity, preserveIdentity);
+		return { size: img.size, blocks: img.indices.length };
 	} finally {
 		await store.close();
 	}
-	return { size: img.size, blocks: img.indices.length };
+}
+
+/**
+ * Read a persisted (inactive) data disk as uncompressed kwsparse parts plus
+ * its snapshot identity (`uid`, `gen`). Must not be open in another worker.
+ */
+export async function exportStoredDataDisk({ name = DATA_DISK_NAME, version = DATA_DISK_VERSION, backend = "idb", log, waitMs, dir }: DataDiskNameOptions & { waitMs?: number } = {}): Promise<{ size: number; blocks: number; parts: BlobPart[]; uid: string; gen: number }> {
+	if (backend === "opfs") {
+		const disk = await openOpfsDisk(name, version, { dir, log, waitMs });
+		try {
+			if (!disk.complete || !disk.uid) throw new Error(`data disk ${name}-${version} is not initialized`);
+			const { size, blocks, parts } = await disk.exportParts();
+			return { size, blocks, parts, uid: disk.uid, gen: disk.gen };
+		} finally {
+			disk.close();
+		}
+	}
+	const info = await dataDiskInfo({ name, version, backend: "idb" });
+	if (!info.exists || info.fenced || !info.size || !info.uid) throw new Error(`data disk ${name}-${version} is not initialized or is fenced`);
+	const { store, identity } = dataDiskStore(info.size, { name, version, log });
+	try {
+		const idx = await store.open(info.identity ?? identity, { onMismatch: "refuse", write: false });
+		if (idx.mismatch || !idx.initialized) throw new Error(`data disk ${name}-${version} cannot be exported`);
+		const all = await store.readAll();
+		const list = [...all.entries()]
+			.filter(([, d]) => d.length === BLOCK && !isZeroBlock(d))
+			.sort((a, b) => a[0] - b[0]);
+		const parts: BlobPart[] = [kwsparseHeader(info.size, BLOCK, list.map(([b]) => b)) as Uint8Array<ArrayBuffer>];
+		for (const [, d] of list) parts.push(d as Uint8Array<ArrayBuffer>);
+		return { size: info.size, blocks: list.length, parts, uid: idx.uid ?? info.uid, gen: idx.gen ?? 0 };
+	} finally {
+		await store.close();
+	}
 }
 
 /**

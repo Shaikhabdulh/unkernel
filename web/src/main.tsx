@@ -11,6 +11,9 @@
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { App } from "./components/App.tsx";
+import { LoginGate, type LoginChoice } from "./components/LoginGate.tsx";
+import { fetchAuthStatus, getAccessToken, logoutGoogle, startGoogleLogin, type AuthStatus } from "./auth-client.ts";
+import { GoogleDriveBackupClient, type DriveBackupSummary } from "./drive-backup.ts";
 import { readConfig } from "./config.ts";
 import { initDrop } from "./drop.ts";
 import { KW } from "./kw.ts";
@@ -44,8 +47,10 @@ const ui = createUi(cfg);
 KW.ui = ui;
 // The desktop theme first (themes/index.ts: a saved one other than the page's own is a chunk to fetch), so the first render is its.
 await initTheme();
+// Reuse one React root across optional LoginGate and App.
+const root = createRoot(document.getElementById("root")!);
 // Rendered at once (it replaces index.html's splash), so boot.ts finds the terminal's element.
-flushSync(() => createRoot(document.getElementById("root")!).render(<App />));
+flushSync(() => root.render(<App />));
 initDrop();
 
 async function preflight(): Promise<boolean> {
@@ -101,19 +106,104 @@ async function preflight(): Promise<boolean> {
 // Errors that happened before this module ran.
 for (const e of KW.errors.slice()) ui.onError(e);
 
+const AUTH_MODE_KEY = "kw-auth-mode";
+
+async function awaitLoginChoice(): Promise<LoginChoice | null> {
+	const params = new URLSearchParams(location.search);
+	const authError = params.get("auth_error");
+	const skipByUrl = params.get("local") === "1";
+	const savedMode = (() => { try { return sessionStorage.getItem(AUTH_MODE_KEY); } catch { return null; } })();
+	if (skipByUrl || (savedMode === "local" && !authError)) {
+		// Do not block local boot, but still discover whether Google Sign-In is available for Settings.
+		void fetchAuthStatus().then((s) => {
+			KW.authConfigured = s.configured;
+			if (s.signedIn && s.user) KW.authUser = s.user;
+		});
+		return { mode: "local" };
+	}
+	const status: AuthStatus = await fetchAuthStatus();
+	KW.authConfigured = status.configured;
+	if (!status.configured) return { mode: "local" };
+	if (status.signedIn && status.user && savedMode === "google" && !authError) {
+		KW.authUser = status.user;
+		return { mode: "google", user: status.user };
+	}
+	let currentStatus = status;
+	let backups: DriveBackupSummary[] = [];
+	let loadingBackups = status.signedIn;
+	let error: string | null = authError ? `Google sign-in failed (${authError}). You can try again or continue locally.` : null;
+	let settled = false;
+	let reqGen = 0;
+	return new Promise<LoginChoice>((resolve) => {
+		const renderGate = () => {
+			if (settled) return;
+			root.render(
+				<LoginGate
+					status={currentStatus}
+					backups={backups}
+					loadingBackups={loadingBackups}
+					error={error}
+					onSignIn={() => startGoogleLogin(location.pathname + location.search)}
+					onSignOut={async () => {
+						reqGen++;
+						await logoutGoogle();
+						try { sessionStorage.removeItem(AUTH_MODE_KEY); } catch {}
+						currentStatus = { configured: true, signedIn: false };
+						backups = [];
+						loadingBackups = false;
+						error = null;
+						KW.authUser = null;
+						renderGate();
+					}}
+					onChoose={(choice) => {
+						if (settled) return;
+						settled = true;
+						reqGen++;
+						try { sessionStorage.setItem(AUTH_MODE_KEY, choice.mode); } catch {}
+						KW.authUser = choice.mode === "google" ? choice.user : null;
+						KW.pendingDriveRestore = choice.mode === "google" ? (choice.restore ?? null) : null;
+						resolve(choice);
+					}}
+				/>,
+			);
+		};
+		renderGate();
+		if (status.signedIn) {
+			const myGen = ++reqGen;
+			const drive = new GoogleDriveBackupClient({ getToken: async (o) => (await getAccessToken(o)).accessToken });
+			drive.listBackups().then(
+				(list) => {
+					if (settled || myGen !== reqGen) return;
+					backups = list;
+					loadingBackups = false;
+					renderGate();
+				},
+				(e: unknown) => {
+					if (settled || myGen !== reqGen) return;
+					loadingBackups = false;
+					error = (e as Error)?.message ?? String(e);
+					renderGate();
+				},
+			);
+		}
+	});
+}
+
 if (ui.state() !== "error") {
-	// Fetched while the preflight runs (it has no side effects until start()); its failure counts only once the preflight passed.
-	const boot = import("./boot.ts");
-	boot.catch(() => {});
 	preflight().then(async (ok) => {
 		if (!ok) return;
+		const choice = await awaitLoginChoice();
+		if (choice) {
+			// Ensure App (and #term) is mounted synchronously before boot.ts starts.
+			flushSync(() => root.render(<App />));
+		}
 		ui.bootStep("Loading");
 		const timer = setTimeout(() => {
 			if (!KW.started) ui.fail("watchdog", "The boot module did not start within 20 s", "No error was reported; module scripts may be blocked or very slow to load.");
 		}, 20000);
 		let mod: typeof import("./boot.ts");
 		try {
-			mod = await boot;
+			mod = await import("./boot.ts");
 		} catch (e) {
 			clearTimeout(timer);
 			ui.fail("resource", `Failed to load the boot module (boot.ts, wterm and the kernel runtime): ${(e as Error).message}`, (e as Error).stack, { title: "A page script failed to load" });

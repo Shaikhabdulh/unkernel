@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Cloudflare D1 access-audit writer (best-effort auth telemetry) and strictly
+// SELECT-only query helpers for the read-only /admin dashboard. Uses only Web
+// standard APIs so it runs identically on Cloudflare Workers and Node's sqlite.
+import type { AuthSession } from "./auth-crypto.ts";
+
+export interface D1MetaLike {
+	changes?: number;
+}
+
+export interface D1ResultLike<T = Record<string, unknown>> {
+	results: T[];
+	meta?: D1MetaLike;
+}
+
+export interface D1RunResultLike {
+	success: boolean;
+	meta?: D1MetaLike;
+}
+
+export interface D1PreparedStatementLike {
+	bind(...values: unknown[]): D1PreparedStatementLike;
+	first<T = Record<string, unknown>>(): Promise<T | null>;
+	all<T = Record<string, unknown>>(): Promise<D1ResultLike<T>>;
+	run(): Promise<D1RunResultLike>;
+}
+
+/** Minimal structural subset of Cloudflare's D1Database binding. */
+export interface D1DatabaseLike {
+	prepare(query: string): D1PreparedStatementLike;
+	batch?(statements: D1PreparedStatementLike[]): Promise<D1RunResultLike[]>;
+}
+
+export type AccessEventType = "sign_in" | "token_refresh" | "sign_out";
+export type UserSortKey = "last_seen" | "first_seen" | "sign_ins" | "email";
+
+export interface RecordAccessEventInput {
+	sub: string;
+	email: string;
+	name: string;
+	picture?: string | null;
+	event: AccessEventType;
+	at?: number;
+	country?: string | null;
+	ipHash?: string | null;
+	userAgent?: string | null;
+}
+
+export interface AdminOverview {
+	dbBound: boolean;
+	now: number;
+	totals: {
+		users: number;
+		active24h: number;
+		active7d: number;
+		active30d: number;
+		signIns24h: number;
+		refreshes24h: number;
+	};
+}
+
+export interface AdminUserRow {
+	sub: string;
+	email: string;
+	name: string;
+	firstSeenAt: number;
+	lastSeenAt: number;
+	signInCount: number;
+	refreshCount: number;
+	lastEvent: string;
+	lastCountry: string | null;
+	lastIpHash: string | null;
+	lastUserAgent: string | null;
+}
+
+export interface AdminEventRow {
+	id: number;
+	userSub: string;
+	email: string | null;
+	name: string | null;
+	event: string;
+	at: number;
+	country: string | null;
+	ipHash: string | null;
+	userAgent: string | null;
+}
+
+const VALID_EVENTS = new Set<AccessEventType>(["sign_in", "token_refresh", "sign_out"]);
+const DAY_MS = 86_400_000;
+const enc = new TextEncoder();
+
+/** Parse comma-separated ADMIN_EMAILS (lowercased, trimmed). Empty set fails closed. */
+export function readAdminEmails(env: Record<string, unknown> = {}): Set<string> {
+	const raw = typeof env.ADMIN_EMAILS === "string" ? env.ADMIN_EMAILS : "";
+	const out = new Set<string>();
+	for (const part of raw.split(",")) {
+		const email = part.trim().toLowerCase();
+		if (email) out.add(email);
+	}
+	return out;
+}
+
+/** True only when the session has a verified Google email listed in ADMIN_EMAILS. */
+export function isAdminSession(session: AuthSession | null | undefined, adminEmails: Set<string>): boolean {
+	if (!session || adminEmails.size === 0 || session.emailVerified !== true) return false;
+	const email = session.email.trim().toLowerCase();
+	return Boolean(email) && adminEmails.has(email);
+}
+
+/** Return first 16 hex chars of HMAC-SHA256(client IP), or null if no IP header is present. */
+export async function hashClientIp(req: Request, secret: Uint8Array): Promise<string | null> {
+	const rawIp =
+		req.headers.get("cf-connecting-ip")?.trim()
+		|| req.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+		|| "";
+	if (!rawIp || secret.byteLength !== 32) return null;
+	const key = await crypto.subtle.importKey(
+		"raw",
+		secret as Uint8Array<ArrayBuffer>,
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign"],
+	);
+	const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(rawIp)));
+	let hex = "";
+	for (let i = 0; i < 8; i++) hex += sig[i]!.toString(16).padStart(2, "0");
+	return hex;
+}
+
+/** Extract privacy-safe request metadata (country, HMAC-hashed IP, truncated UA). */
+export async function extractRequestMeta(
+	req: Request,
+	secret: Uint8Array,
+): Promise<{ country: string | null; ipHash: string | null; userAgent: string | null }> {
+	const rawCountry = req.headers.get("cf-ipcountry")?.trim().toUpperCase() ?? "";
+	const country = /^[A-Z0-9]{2,8}$/.test(rawCountry) ? rawCountry : null;
+	const rawUa = req.headers.get("user-agent")?.trim() ?? "";
+	const userAgent = rawUa ? rawUa.slice(0, 160) : null;
+	const ipHash = await hashClientIp(req, secret).catch(() => null);
+	return { country, ipHash, userAgent };
+}
+
+/** Upsert user summary and append one audit event (used only by auth routes). */
+export async function recordAccessEvent(db: D1DatabaseLike, input: RecordAccessEventInput): Promise<void> {
+	if (!VALID_EVENTS.has(input.event)) throw new Error(`invalid access event: ${input.event}`);
+	const at = input.at ?? Date.now();
+	const signInInc = input.event === "sign_in" ? 1 : 0;
+	const refreshInc = input.event === "token_refresh" ? 1 : 0;
+	const picture = input.picture ?? null;
+	const country = input.country ?? null;
+	const ipHash = input.ipHash ?? null;
+	const userAgent = input.userAgent ?? null;
+
+	const upsertUser = db.prepare(
+		`INSERT INTO users (
+			sub, email, name, picture, first_seen_at, last_seen_at,
+			sign_in_count, refresh_count, last_event, last_country, last_ip_hash, last_user_agent
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(sub) DO UPDATE SET
+			email = excluded.email,
+			name = excluded.name,
+			picture = COALESCE(excluded.picture, users.picture),
+			last_seen_at = MAX(users.last_seen_at, excluded.last_seen_at),
+			sign_in_count = users.sign_in_count + excluded.sign_in_count,
+			refresh_count = users.refresh_count + excluded.refresh_count,
+			last_event = CASE WHEN excluded.last_seen_at >= users.last_seen_at THEN excluded.last_event ELSE users.last_event END,
+			last_country = COALESCE(excluded.last_country, users.last_country),
+			last_ip_hash = COALESCE(excluded.last_ip_hash, users.last_ip_hash),
+			last_user_agent = COALESCE(excluded.last_user_agent, users.last_user_agent)`,
+	).bind(
+		input.sub, input.email, input.name, picture, at, at,
+		signInInc, refreshInc, input.event, country, ipHash, userAgent,
+	);
+
+	const insertEvent = db.prepare(
+		`INSERT INTO access_events (user_sub, event, at, country, ip_hash, user_agent)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+	).bind(input.sub, input.event, at, country, ipHash, userAgent);
+
+	if (typeof db.batch === "function") {
+		await db.batch([upsertUser, insertEvent]);
+	} else {
+		await upsertUser.run();
+		await insertEvent.run();
+	}
+}
+
+/** Read-only summary counters (SELECT only). */
+export async function queryAdminOverview(db: D1DatabaseLike, now: number = Date.now()): Promise<AdminOverview> {
+	const t24h = now - DAY_MS;
+	const t7d = now - 7 * DAY_MS;
+	const t30d = now - 30 * DAY_MS;
+
+	const userCounts = await db.prepare(
+		`SELECT
+			COUNT(*) AS users,
+			COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0) AS active24h,
+			COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0) AS active7d,
+			COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0) AS active30d
+		FROM users`,
+	).bind(t24h, t7d, t30d).first<Record<string, number>>();
+
+	const eventCounts = await db.prepare(
+		`SELECT
+			COALESCE(SUM(CASE WHEN event = 'sign_in' THEN 1 ELSE 0 END), 0) AS signIns24h,
+			COALESCE(SUM(CASE WHEN event = 'token_refresh' THEN 1 ELSE 0 END), 0) AS refreshes24h
+		FROM access_events
+		WHERE at >= ?`,
+	).bind(t24h).first<Record<string, number>>();
+
+	return {
+		dbBound: true,
+		now,
+		totals: {
+			users: Number(userCounts?.users ?? 0),
+			active24h: Number(userCounts?.active24h ?? 0),
+			active7d: Number(userCounts?.active7d ?? 0),
+			active30d: Number(userCounts?.active30d ?? 0),
+			signIns24h: Number(eventCounts?.signIns24h ?? 0),
+			refreshes24h: Number(eventCounts?.refreshes24h ?? 0),
+		},
+	};
+}
+
+function escapeLike(raw: string): string {
+	return raw.replace(/[\\%_]/g, "\\$&");
+}
+
+function clampInt(raw: number | undefined, fallback: number, min: number, max: number): number {
+	if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
+	return Math.max(min, Math.min(max, Math.floor(raw)));
+}
+
+const USER_ORDER_BY: Record<UserSortKey, string> = {
+	last_seen: "last_seen_at DESC, email ASC",
+	first_seen: "first_seen_at DESC, email ASC",
+	sign_ins: "sign_in_count DESC, last_seen_at DESC",
+	email: "email ASC, last_seen_at DESC",
+};
+
+/** Validate and normalize a user sort key (falls back to last_seen). */
+export function parseUserSort(raw: string | null): UserSortKey {
+	if (raw === "first_seen" || raw === "sign_ins" || raw === "email" || raw === "last_seen") return raw;
+	return "last_seen";
+}
+
+/** Validate an optional event filter string. */
+export function isValidAccessEvent(raw: string): raw is AccessEventType {
+	return VALID_EVENTS.has(raw as AccessEventType);
+}
+
+/** Read-only paginated user list (SELECT only). */
+export async function queryAdminUsers(
+	db: D1DatabaseLike,
+	opts: { q?: string; sort?: UserSortKey; limit?: number; offset?: number } = {},
+): Promise<{ total: number; limit: number; offset: number; users: AdminUserRow[] }> {
+	const limit = clampInt(opts.limit, 50, 1, 100);
+	const offset = clampInt(opts.offset, 0, 0, 100_000);
+	const sort = opts.sort ?? "last_seen";
+	const q = opts.q?.trim() ?? "";
+
+	const where = q ? "WHERE email LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\'" : "";
+	const filterParams = q ? [`%${escapeLike(q)}%`, `%${escapeLike(q)}%`] : [];
+
+	const countRow = await db.prepare(`SELECT COUNT(*) AS total FROM users ${where}`)
+		.bind(...filterParams)
+		.first<{ total: number }>();
+
+	const rows = await db.prepare(
+		`SELECT
+			sub, email, name, first_seen_at, last_seen_at,
+			sign_in_count, refresh_count, last_event,
+			last_country, last_ip_hash, last_user_agent
+		FROM users
+		${where}
+		ORDER BY ${USER_ORDER_BY[sort]}
+		LIMIT ? OFFSET ?`,
+	).bind(...filterParams, limit, offset).all<Record<string, unknown>>();
+
+	return {
+		total: Number(countRow?.total ?? 0),
+		limit,
+		offset,
+		users: rows.results.map((r) => ({
+			sub: String(r.sub),
+			email: String(r.email),
+			name: String(r.name),
+			firstSeenAt: Number(r.first_seen_at),
+			lastSeenAt: Number(r.last_seen_at),
+			signInCount: Number(r.sign_in_count),
+			refreshCount: Number(r.refresh_count),
+			lastEvent: String(r.last_event),
+			lastCountry: r.last_country === null || r.last_country === undefined ? null : String(r.last_country),
+			lastIpHash: r.last_ip_hash === null || r.last_ip_hash === undefined ? null : String(r.last_ip_hash),
+			lastUserAgent: r.last_user_agent === null || r.last_user_agent === undefined ? null : String(r.last_user_agent),
+		})),
+	};
+}
+
+/** Read-only paginated access event log joined with user email/name (SELECT only). */
+export async function queryAdminEvents(
+	db: D1DatabaseLike,
+	opts: { event?: AccessEventType | null; sub?: string | null; limit?: number; offset?: number } = {},
+): Promise<{ total: number; limit: number; offset: number; events: AdminEventRow[] }> {
+	const limit = clampInt(opts.limit, 50, 1, 200);
+	const offset = clampInt(opts.offset, 0, 0, 100_000);
+	const clauses: string[] = [];
+	const params: unknown[] = [];
+
+	if (opts.event) {
+		clauses.push("e.event = ?");
+		params.push(opts.event);
+	}
+	if (opts.sub) {
+		clauses.push("e.user_sub = ?");
+		params.push(opts.sub);
+	}
+	const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+
+	const countRow = await db.prepare(`SELECT COUNT(*) AS total FROM access_events e ${where}`)
+		.bind(...params)
+		.first<{ total: number }>();
+
+	const rows = await db.prepare(
+		`SELECT
+			e.id, e.user_sub, u.email, u.name, e.event, e.at, e.country, e.ip_hash, e.user_agent
+		FROM access_events e
+		LEFT JOIN users u ON u.sub = e.user_sub
+		${where}
+		ORDER BY e.at DESC, e.id DESC
+		LIMIT ? OFFSET ?`,
+	).bind(...params, limit, offset).all<Record<string, unknown>>();
+
+	return {
+		total: Number(countRow?.total ?? 0),
+		limit,
+		offset,
+		events: rows.results.map((r) => ({
+			id: Number(r.id),
+			userSub: String(r.user_sub),
+			email: r.email === null || r.email === undefined ? null : String(r.email),
+			name: r.name === null || r.name === undefined ? null : String(r.name),
+			event: String(r.event),
+			at: Number(r.at),
+			country: r.country === null || r.country === undefined ? null : String(r.country),
+			ipHash: r.ip_hash === null || r.ip_hash === undefined ? null : String(r.ip_hash),
+			userAgent: r.user_agent === null || r.user_agent === undefined ? null : String(r.user_agent),
+		})),
+	};
+}

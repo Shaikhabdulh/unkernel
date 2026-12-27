@@ -79,14 +79,14 @@ async function reset(wipeDisk) {
 		const names = indexedDB.databases ? (await indexedDB.databases()).map((d) => d.name) : KNOWN_DBS;
 		let n = 0;
 		for (const name of names) {
-			if (name === DATA_DISK && !wipeDisk) { log(`IndexedDB ${name}: kept (the data disk)`); continue; }
+			if (name && name.startsWith("kwdisk:kwdata") && !wipeDisk) { log(`IndexedDB ${name}: kept (data disk)`); continue; }
 			log(`IndexedDB ${name}: ${await deleteDb(name)}`);
 			n++;
 		}
-		if (!n && !names.includes(DATA_DISK)) log("IndexedDB: none");
+		if (!n && !names.some((name) => name && name.startsWith("kwdisk:kwdata"))) log("IndexedDB: none");
 	});
 	await step("OPFS", async () => {
-		if (!wipeDisk) return log("OPFS: kept (the data disk)");
+		if (!wipeDisk) return log("OPFS: kept (data disks)");
 		if (!navigator.storage || !navigator.storage.getDirectory) return log("OPFS: not available here");
 		let dir;
 		try {
@@ -94,18 +94,33 @@ async function reset(wipeDisk) {
 		} catch (e) {
 			return log(e && e.name === "NotFoundError" ? "OPFS: no data disk" : `OPFS: not available (${e && e.message || e})`);
 		}
-		try {
-			// Its header first: a removal cut off half way leaves a disk the page makes again.
-			const disk = await dir.getDirectoryHandle(OPFS_DISK);
-			try { await disk.removeEntry("meta"); } catch (e) { if (!e || e.name !== "NotFoundError") throw e; }
-			await dir.removeEntry(OPFS_DISK, { recursive: true });
-			log(`OPFS ${OPFS_ROOT}/${OPFS_DISK}: deleted`);
-		} catch (e) {
-			if (e && e.name === "NotFoundError") return log("OPFS: no data disk");
-			log(`OPFS ${OPFS_ROOT}/${OPFS_DISK}: ${e && e.name === "NoModificationAllowedError" ? "in use by an open tab: close it and reset again" : `failed: ${e && e.message || e}`}`);
+		let found = 0;
+		for await (const entry of dir.keys()) {
+			if (!entry.startsWith("kwdata")) continue;
+			found++;
+			try {
+				// Its header first: a removal cut off half way leaves a disk the page makes again.
+				const disk = await dir.getDirectoryHandle(entry);
+				try { await disk.removeEntry("meta"); } catch (e) { if (!e || e.name !== "NotFoundError") throw e; }
+				await dir.removeEntry(entry, { recursive: true });
+				log(`OPFS ${OPFS_ROOT}/${entry}: deleted`);
+			} catch (e) {
+				if (e && e.name === "NotFoundError") continue;
+				log(`OPFS ${OPFS_ROOT}/${entry}: ${e && e.name === "NoModificationAllowedError" ? "in use by an open tab: close it and reset again" : `failed: ${e && e.message || e}`}`);
+			}
 		}
+		if (!found) log("OPFS: no data disk");
 	});
-	await step("localStorage", async () => { log(`localStorage: ${localStorage.length} keys cleared`); localStorage.clear(); });
+	await step("localStorage", async () => {
+		const preserve = (k) => !wipeDisk && (k === "kw.profiles" || /^kw\.p\.[a-z0-9]{8,16}\.(settings|tailscale)$/.test(k));
+		const keys = [];
+		for (let i = 0; i < localStorage.length; i++) {
+			const k = localStorage.key(i);
+			if (k !== null && !preserve(k)) keys.push(k);
+		}
+		for (const k of keys) localStorage.removeItem(k);
+		log(`localStorage: ${keys.length} keys cleared${!wipeDisk && localStorage.length ? ` (${localStorage.length} profile keys kept)` : ""}`);
+	});
 	await step("sessionStorage", async () => { sessionStorage.clear(); log("sessionStorage: cleared"); });
 	log("\nDone.");
 }
