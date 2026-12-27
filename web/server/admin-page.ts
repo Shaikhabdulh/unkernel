@@ -223,6 +223,9 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 	const lockBtn = twoFaEnabled
 		? `<button id="btn-lock" type="button" class="btn">Lock 2FA</button>`
 		: "";
+	const clearLogsBtn = twoFaEnabled
+		? `<button id="btn-clear-logs" type="button" class="btn btn-danger">Clear logs</button>`
+		: "";
 	return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>unkernel Admin</title><style>${BASE_CSS}</style></head>
@@ -346,7 +349,7 @@ ${twoFaNotice}
 				<button type="button" class="pill" data-ev="sign_out">Sign out</button>
 				<button type="button" class="pill" data-ev="token_refresh">Refresh</button>
 			</div>
-			<button id="btn-clear-logs" type="button" class="btn btn-danger">Clear logs</button>
+			${clearLogsBtn}
 		</div>
 	</div>
 	<div class="tbl-wrap">
@@ -822,33 +825,35 @@ ${twoFaNotice}
 	var clearBtn = document.getElementById("btn-clear-logs");
 	var clearCancel = document.getElementById("clear-cancel");
 	var clearConfirm = document.getElementById("clear-confirm");
-	clearBtn.addEventListener("click", function () { clearModal.className = "modal-bg"; });
-	clearCancel.addEventListener("click", function () { clearModal.className = "modal-bg hidden"; });
-	clearModal.addEventListener("click", function (ev) { if (ev.target === clearModal) clearModal.className = "modal-bg hidden"; });
-	clearConfirm.addEventListener("click", async function () {
-		clearConfirm.disabled = true;
-		try {
-			var res = await fetch("/api/admin/events/clear", {
-				method: "POST",
-				credentials: "same-origin",
-				cache: "no-store",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ confirm: "CLEAR" }),
-			});
-			var body = await res.json().catch(function () { return {}; });
-			if (res.status === 403 && body.code === "2fa_required") { location.reload(); return; }
-			if (!res.ok) throw new Error(body.error || ("Clear failed (" + res.status + ")"));
-			clearModal.className = "modal-bg hidden";
-			state.eventOffset = 0;
-			await reloadAll();
-			setBanner("Cleared " + (body.deleted ?? 0) + " access event log(s).", false);
-		} catch (e) {
-			clearModal.className = "modal-bg hidden";
-			setBanner(e.message || String(e), true);
-		} finally {
-			clearConfirm.disabled = false;
-		}
-	});
+	if (clearBtn && clearModal && clearCancel && clearConfirm) {
+		clearBtn.addEventListener("click", function () { clearModal.className = "modal-bg"; });
+		clearCancel.addEventListener("click", function () { clearModal.className = "modal-bg hidden"; });
+		clearModal.addEventListener("click", function (ev) { if (ev.target === clearModal) clearModal.className = "modal-bg hidden"; });
+		clearConfirm.addEventListener("click", async function () {
+			clearConfirm.disabled = true;
+			try {
+				var res = await fetch("/api/admin/events/clear", {
+					method: "POST",
+					credentials: "same-origin",
+					cache: "no-store",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ confirm: "CLEAR" }),
+				});
+				var body = await res.json().catch(function () { return {}; });
+				if (res.status === 403 && body.code === "2fa_required") { location.reload(); return; }
+				if (!res.ok) throw new Error(body.error || ("Clear failed (" + res.status + ")"));
+				clearModal.className = "modal-bg hidden";
+				state.eventOffset = 0;
+				await reloadAll();
+				setBanner("Cleared " + (body.deleted ?? 0) + " access event log(s).", false);
+			} catch (e) {
+				clearModal.className = "modal-bg hidden";
+				setBanner(e.message || String(e), true);
+			} finally {
+				clearConfirm.disabled = false;
+			}
+		});
+	}
 
 	reloadAll();
 })();

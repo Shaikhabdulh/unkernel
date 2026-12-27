@@ -183,12 +183,14 @@ export async function handleAdminApi(
 	}
 
 	if (isClearPost) {
-		if (totp.configured) {
-			if (!totp.key) return json({ error: "2FA configuration is invalid" }, 503);
-			if (!(await isAdmin2faVerified(req, env, session, now))) {
-				emitObsLog("warn", "admin.denied", { route: url.pathname, method: "POST", status: 403, country: reqCountry(req), reason: "2fa_required" });
-				return json({ error: "2FA verification required", code: "2fa_required" }, 403);
-			}
+		if (!totp.configured) {
+			emitObsLog("warn", "admin.denied", { route: url.pathname, method: "POST", status: 403, country: reqCountry(req), reason: "2fa_not_enabled" });
+			return json({ error: "Enable 2FA before clearing logs", code: "2fa_required" }, 403);
+		}
+		if (!totp.key) return json({ error: "2FA configuration is invalid" }, 503);
+		if (!(await isAdmin2faVerified(req, env, session, now))) {
+			emitObsLog("warn", "admin.denied", { route: url.pathname, method: "POST", status: 403, country: reqCountry(req), reason: "2fa_required" });
+			return json({ error: "2FA verification required", code: "2fa_required" }, 403);
 		}
 		if (!db) return json({ error: "D1 database binding (DB) is not configured", dbBound: false }, 503);
 		const raw = await req.text().catch(() => "");

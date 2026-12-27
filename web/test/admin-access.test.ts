@@ -599,6 +599,17 @@ test("admin 2FA gates /admin and /api/admin, resists CSRF/replays, locks after 5
 		assert.equal(lockRes.status, 200);
 		assert.match(lockRes.headers.getSetCookie().join(";"), /kw_admin_2fa=;.*Max-Age=0/);
 
+		// Clear logs is blocked when 2FA is disabled too (never exposed without 2FA)
+		const clear2faOff = await handleAdminApi(
+			new Request("https://example.test/api/admin/events/clear", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ confirm: "CLEAR" }),
+			}),
+			authEnv, admins, db, now, { configured: false, key: null },
+		);
+		assert.equal(clear2faOff.status, 403);
+
 		// Confirm clear-logs requires same-origin, confirm="CLEAR", and 2FA when enabled, and preserves users
 		const noConfirm = await handleAdminApi(
 			new Request("https://example.test/api/admin/events/clear", {
