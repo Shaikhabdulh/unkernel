@@ -3,8 +3,8 @@
 // Standalone server-rendered read-only /admin page and optional TOTP 2FA gate.
 // Uses strict nonce CSP and DOM textContent rendering so untrusted user names,
 // emails, or user agents can never execute script.
-import { isAdminSession } from "./access-db.ts";
-import { isAdmin2faVerified } from "./admin-handler.ts";
+import { isAdminSession, type D1DatabaseLike } from "./access-db.ts";
+import { isAdmin2faVerified, resolveAdminTotp } from "./admin-handler.ts";
 import { parseCookies, unsealCookie, type AuthEnv, type AuthSession } from "./auth-crypto.ts";
 import { emitObsLog, reqCountry } from "./obs-log.ts";
 import type { AdminTotpConfig } from "./totp.ts";
@@ -107,6 +107,10 @@ input:focus,select:focus{outline:none;border-color:var(--accent)}
 .ctry-fill{height:100%;background:var(--accent);border-radius:999px}
 .btn-danger{border-color:color-mix(in srgb,var(--err) 45%,transparent);color:var(--err)}
 .btn-danger:hover{background:var(--err-bg);border-color:var(--err)}
+.qr-box{display:inline-flex;padding:10px;border-radius:12px;background:#fff;border:1px solid var(--line);margin:10px auto}
+.qr-box svg{width:200px;height:200px;display:block}
+.secret-row{display:flex;align-items:center;gap:8px;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:7px 10px;margin:8px 0 12px}
+.secret-row code{flex:1;font:600 12.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;letter-spacing:.06em;color:var(--fg)}
 .modal-bg{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:16px;background:color-mix(in srgb,var(--bg) 72%,transparent);backdrop-filter:blur(4px)}
 .modal-bg.hidden{display:none}
 .modal{width:100%;max-width:420px;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:0 24px 60px rgba(0,0,0,.45)}
@@ -213,19 +217,36 @@ function twoFaGateHtml(adminEmail: string, nonce: string): string {
 </body></html>`;
 }
 
-function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean): string {
+function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean, twoFaSource: "env" | "db" | "none"): string {
 	const twoFaBadge = twoFaEnabled
 		? `<span class="badge badge-ok" title="Protected by Google OAuth + TOTP 2FA">2FA active</span>`
-		: `<span class="badge badge-warn" title="Set a non-empty Base32 ADMIN_TOTP_SECRET Worker secret to enable TOTP 2FA">2FA off</span>`;
+		: `<span class="badge badge-warn" title="Enable 2FA with an authenticator QR code">2FA off</span>`;
 	const twoFaNotice = twoFaEnabled
 		? ""
-		: `<div class="banner" role="status"><strong>2FA is currently inactive.</strong> If you already created <code>ADMIN_TOTP_SECRET</code>, its uploaded value may be empty — run <code>node scripts/gen-totp.mjs</code> and re-upload it non-interactively via Wrangler to enforce 6-digit authenticator verification.</div>`;
+		: `<div class="banner" role="status" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px"><span><strong>2FA is off.</strong> Scan a QR code with Google Authenticator, Bitwarden, or 1Password to protect /admin and unlock Clear logs.</span><button id="btn-setup-2fa-banner" type="button" class="btn btn-primary">Set up 2FA</button></div>`;
+	const setupBtn = !twoFaEnabled
+		? `<button id="btn-setup-2fa" type="button" class="btn btn-primary">Set up 2FA</button>`
+		: `<button id="btn-security" type="button" class="btn">Security</button>`;
 	const lockBtn = twoFaEnabled
 		? `<button id="btn-lock" type="button" class="btn">Lock 2FA</button>`
 		: "";
 	const clearLogsBtn = twoFaEnabled
 		? `<button id="btn-clear-logs" type="button" class="btn btn-danger">Clear logs</button>`
 		: "";
+	const securityBody = twoFaSource === "env"
+		? `<p class="muted" style="margin:8px 0 14px;font-size:12.5px">2FA is managed via Cloudflare Worker secret (<code>ADMIN_TOTP_SECRET</code>). Update or remove it in your Cloudflare Worker settings.</p>`
+		: `<p class="muted" style="margin:8px 0 12px;font-size:12.5px">2FA secret is stored encrypted (AES-256-GCM) in D1. You can rotate to a new QR code or disable 2FA below.</p>
+		<div class="row" style="margin-bottom:14px">
+			<button id="btn-rotate-2fa" type="button" class="btn btn-primary">Rotate QR code</button>
+		</div>
+		<div style="border-top:1px solid var(--line);padding-top:12px">
+			<div class="faint" style="margin-bottom:6px">Enter a current 6-digit code to disable 2FA:</div>
+			<div id="sec-err" class="banner banner-err hidden" role="alert"></div>
+			<div class="row">
+				<input id="disable-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" style="width:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.18em;text-align:center">
+				<button id="btn-disable-2fa" type="button" class="btn btn-danger">Disable 2FA</button>
+			</div>
+		</div>`;
 	return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>unkernel Admin</title><style>${BASE_CSS}</style></head>
@@ -241,6 +262,7 @@ function dashboardHtml(adminEmail: string, nonce: string, twoFaEnabled: boolean)
 		<span class="faint mono">${esc(adminEmail)}</span>
 		<button id="btn-auto" type="button" class="btn btn-active" title="Automatically refresh every 30 seconds">Auto 30s</button>
 		<button id="btn-refresh" type="button" class="btn">Refresh</button>
+		${setupBtn}
 		${lockBtn}
 		<a class="btn" href="/">Back to unkernel</a>
 	</div>
@@ -392,14 +414,45 @@ ${twoFaNotice}
 				</tr>
 				<tr>
 					<td class="mono">admin_2fa_guard</td>
-					<td>Admin sub (PK), consecutive fails, locked_until, last TOTP step</td>
-					<td>Enforces 15-min lockout after 5 bad codes and blocks replaying the same 30s TOTP code.</td>
+					<td>Admin sub (PK), fails, locked_until, last TOTP step, totp_enabled, AES-256-GCM sealed TOTP secret</td>
+					<td>Stores encrypted self-serve 2FA secret, 15-min lockout after 5 bad codes, and replay protection.</td>
 				</tr>
 			</tbody>
 		</table>
 	</div>
-	<p class="faint" style="margin:8px 0 0"><strong>Never stored in D1:</strong> raw IP addresses, passwords, Google access/refresh tokens, TOTP secrets, Drive backup files, or anything inside a user&apos;s Linux VM.</p>
+	<p class="faint" style="margin:8px 0 0"><strong>Never stored in D1:</strong> raw IP addresses, passwords, plaintext TOTP secrets, Google access/refresh tokens, Drive backup files, or anything inside a user&apos;s Linux VM.</p>
 </details>
+
+<div id="qr-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
+	<div class="modal">
+		<h2 id="qr-modal-title" style="font-size:15px">Set up Authenticator 2FA</h2>
+		<p class="muted" style="margin:6px 0 0;font-size:12.5px">Scan this QR code with Google Authenticator, Bitwarden, Authy, or 1Password. It is generated privately on your server.</p>
+		<div style="text-align:center">
+			<div id="qr-box" class="qr-box"><span class="faint">Generating QR…</span></div>
+		</div>
+		<div class="faint">Or enter this setup key manually (Time-based, 6 digits, 30s):</div>
+		<div class="secret-row">
+			<code id="qr-secret">-</code>
+			<button id="qr-copy" type="button" class="btn">Copy</button>
+		</div>
+		<div id="qr-err" class="banner banner-err hidden" role="alert"></div>
+		<input id="qr-code" class="otp-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="6-digit verification code">
+		<div class="row" style="justify-content:space-between;margin-top:14px">
+			<button id="qr-cancel" type="button" class="btn">Cancel</button>
+			<button id="qr-enable" type="button" class="btn btn-primary">Verify &amp; Enable 2FA</button>
+		</div>
+	</div>
+</div>
+
+<div id="sec-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="sec-modal-title">
+	<div class="modal">
+		<h2 id="sec-modal-title" style="font-size:15px">2FA Security Settings</h2>
+		${securityBody}
+		<div class="row" style="justify-content:flex-end;margin-top:14px">
+			<button id="sec-close" type="button" class="btn">Close</button>
+		</div>
+	</div>
+</div>
 
 <div id="clear-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="clear-modal-title">
 	<div class="modal">
@@ -821,6 +874,147 @@ ${twoFaNotice}
 		});
 	}
 
+	var qrModal = document.getElementById("qr-modal");
+	var qrBox = document.getElementById("qr-box");
+	var qrSecret = document.getElementById("qr-secret");
+	var qrErr = document.getElementById("qr-err");
+	var qrCode = document.getElementById("qr-code");
+	var qrEnable = document.getElementById("qr-enable");
+	var qrCopy = document.getElementById("qr-copy");
+	var qrCancel = document.getElementById("qr-cancel");
+	var currentRawSecret = "";
+	var enableBusy = false;
+
+	function setQrErr(msg) {
+		if (!msg) { qrErr.className = "banner banner-err hidden"; qrErr.textContent = ""; return; }
+		qrErr.className = "banner banner-err";
+		qrErr.textContent = msg;
+	}
+
+	function renderQrSvgDom(qr) {
+		clear(qrBox);
+		var NS = "http://www.w3.org/2000/svg";
+		var svg = document.createElementNS(NS, "svg");
+		svg.setAttribute("viewBox", "0 0 " + qr.viewSize + " " + qr.viewSize);
+		svg.setAttribute("shape-rendering", "crispEdges");
+		svg.setAttribute("role", "img");
+		svg.setAttribute("aria-label", "Authenticator 2FA QR code");
+		var bg = document.createElementNS(NS, "rect");
+		bg.setAttribute("width", String(qr.viewSize));
+		bg.setAttribute("height", String(qr.viewSize));
+		bg.setAttribute("fill", "#ffffff");
+		svg.appendChild(bg);
+		var p = document.createElementNS(NS, "path");
+		p.setAttribute("d", qr.path);
+		p.setAttribute("fill", "#000000");
+		svg.appendChild(p);
+		qrBox.appendChild(svg);
+	}
+
+	async function openQrSetup() {
+		setQrErr("");
+		qrCode.value = "";
+		qrSecret.textContent = "Generating…";
+		clear(qrBox);
+		qrBox.appendChild(el("span", { class: "faint" }, "Generating QR…"));
+		qrModal.className = "modal-bg";
+		try {
+			var res = await fetch("/api/admin/2fa/setup", { method: "POST", credentials: "same-origin", cache: "no-store" });
+			var body = await res.json().catch(function () { return {}; });
+			if (res.status === 403 && body.code === "2fa_required") { location.reload(); return; }
+			if (!res.ok) throw new Error(body.error || ("Setup failed (" + res.status + ")"));
+			currentRawSecret = body.secret || "";
+			qrSecret.textContent = currentRawSecret.replace(/(.{4})/g, "$1 ").trim();
+			renderQrSvgDom(body.qr);
+			qrCode.focus();
+		} catch (e) {
+			setQrErr(e.message || String(e));
+		}
+	}
+
+	async function submitEnable2fa() {
+		if (enableBusy) return;
+		var code = qrCode.value.replace(/\\D+/g, "").slice(0, 6);
+		if (code.length !== 6) { setQrErr("Enter all 6 digits from your authenticator app."); qrCode.focus(); return; }
+		enableBusy = true; qrEnable.disabled = true; setQrErr("");
+		try {
+			var res = await fetch("/api/admin/2fa/enable", {
+				method: "POST",
+				credentials: "same-origin",
+				cache: "no-store",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: code }),
+			});
+			var body = await res.json().catch(function () { return {}; });
+			if (!res.ok) { setQrErr(body.error || ("Enable failed (" + res.status + ")")); qrCode.select(); return; }
+			location.reload();
+		} catch (e) {
+			setQrErr(e.message || String(e));
+		} finally {
+			enableBusy = false; qrEnable.disabled = false;
+		}
+	}
+
+	var setupBtn = document.getElementById("btn-setup-2fa");
+	var setupBannerBtn = document.getElementById("btn-setup-2fa-banner");
+	if (setupBtn) setupBtn.addEventListener("click", openQrSetup);
+	if (setupBannerBtn) setupBannerBtn.addEventListener("click", openQrSetup);
+	if (qrCancel) qrCancel.addEventListener("click", function () { qrModal.className = "modal-bg hidden"; });
+	if (qrModal) qrModal.addEventListener("click", function (ev) { if (ev.target === qrModal) qrModal.className = "modal-bg hidden"; });
+	if (qrEnable) qrEnable.addEventListener("click", submitEnable2fa);
+	if (qrCode) {
+		qrCode.addEventListener("input", function () {
+			var clean = qrCode.value.replace(/\\D+/g, "").slice(0, 6);
+			if (qrCode.value !== clean) qrCode.value = clean;
+			if (clean.length === 6) submitEnable2fa();
+		});
+		qrCode.addEventListener("keydown", function (ev) { if (ev.key === "Enter") submitEnable2fa(); });
+	}
+	if (qrCopy) {
+		qrCopy.addEventListener("click", function () {
+			if (!currentRawSecret || !navigator.clipboard) return;
+			navigator.clipboard.writeText(currentRawSecret).then(function () {
+				qrCopy.textContent = "Copied";
+				setTimeout(function () { qrCopy.textContent = "Copy"; }, 1500);
+			}, function () {});
+		});
+	}
+
+	var secModal = document.getElementById("sec-modal");
+	var secBtn = document.getElementById("btn-security");
+	var secClose = document.getElementById("sec-close");
+	var rotateBtn = document.getElementById("btn-rotate-2fa");
+	var disableBtn = document.getElementById("btn-disable-2fa");
+	var disableCode = document.getElementById("disable-code");
+	var secErr = document.getElementById("sec-err");
+	if (secBtn && secModal) secBtn.addEventListener("click", function () { if (secErr) secErr.className = "banner banner-err hidden"; secModal.className = "modal-bg"; });
+	if (secClose && secModal) secClose.addEventListener("click", function () { secModal.className = "modal-bg hidden"; });
+	if (secModal) secModal.addEventListener("click", function (ev) { if (ev.target === secModal) secModal.className = "modal-bg hidden"; });
+	if (rotateBtn && secModal) rotateBtn.addEventListener("click", function () { secModal.className = "modal-bg hidden"; openQrSetup(); });
+	if (disableBtn && disableCode && secErr) {
+		disableBtn.addEventListener("click", async function () {
+			var code = disableCode.value.replace(/\\D+/g, "").slice(0, 6);
+			if (code.length !== 6) { secErr.className = "banner banner-err"; secErr.textContent = "Enter a current 6-digit code."; disableCode.focus(); return; }
+			disableBtn.disabled = true;
+			try {
+				var res = await fetch("/api/admin/2fa/disable", {
+					method: "POST",
+					credentials: "same-origin",
+					cache: "no-store",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ code: code }),
+				});
+				var body = await res.json().catch(function () { return {}; });
+				if (!res.ok) { secErr.className = "banner banner-err"; secErr.textContent = body.error || ("Disable failed (" + res.status + ")"); return; }
+				location.reload();
+			} catch (e) {
+				secErr.className = "banner banner-err"; secErr.textContent = e.message || String(e);
+			} finally {
+				disableBtn.disabled = false;
+			}
+		});
+	}
+
 	var clearModal = document.getElementById("clear-modal");
 	var clearBtn = document.getElementById("btn-clear-logs");
 	var clearCancel = document.getElementById("clear-cancel");
@@ -867,7 +1061,8 @@ export async function handleAdminPage(
 	env: AuthEnv | null,
 	adminEmails: Set<string>,
 	now: number = Date.now(),
-	totp: AdminTotpConfig = NO_TOTP,
+	envTotp: AdminTotpConfig = NO_TOTP,
+	db: D1DatabaseLike | null = null,
 ): Promise<Response> {
 	const nonce = makeNonce();
 	if (req.method !== "GET" && req.method !== "HEAD") {
@@ -920,6 +1115,20 @@ export async function handleAdminPage(
 			nonce,
 		);
 	}
+	let totp: AdminTotpConfig;
+	try {
+		totp = await resolveAdminTotp(envTotp, db, session.sub, env.cookieSecret);
+	} catch {
+		return htmlResponse(
+			gateHtml(
+				"2FA check failed",
+				"Could not read 2FA configuration. Try again shortly.",
+				`<a class="btn" href="/">Back to unkernel</a>`,
+			),
+			500,
+			nonce,
+		);
+	}
 	if (totp.configured) {
 		if (!totp.key) {
 			return htmlResponse(
@@ -936,5 +1145,5 @@ export async function handleAdminPage(
 			return htmlResponse(twoFaGateHtml(session.email, nonce), 200, nonce);
 		}
 	}
-	return htmlResponse(dashboardHtml(session.email, nonce, totp.configured), 200, nonce);
+	return htmlResponse(dashboardHtml(session.email, nonce, totp.configured, totp.source ?? "none"), 200, nonce);
 }

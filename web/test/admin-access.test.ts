@@ -17,12 +17,15 @@ import { handleAdminPage } from "../server/admin-page.ts";
 import { formatSetCookie, sealCookie, type AuthEnv, type AuthSession } from "../server/auth-crypto.ts";
 import { handleGoogleAuth } from "../server/auth-google-handler.ts";
 import { handlePresence } from "../server/presence-handler.ts";
-import { decodeBase32, readAdminTotpConfig, totpAtStep, verifyTotpCode } from "../server/totp.ts";
+import { encodeQr, formatInfoBits, rsComputeEc } from "../server/qr.ts";
+import { buildOtpAuthUri, decodeBase32, readAdminTotpConfig, totpAtStep, verifyTotpCode } from "../server/totp.ts";
 
 const SCHEMA_SQL =
 	readFileSync(path.join(import.meta.dirname, "../migrations/0001_access_log.sql"), "utf8")
 	+ "\n"
-	+ readFileSync(path.join(import.meta.dirname, "../migrations/0002_presence_and_2fa.sql"), "utf8");
+	+ readFileSync(path.join(import.meta.dirname, "../migrations/0002_presence_and_2fa.sql"), "utf8")
+	+ "\n"
+	+ readFileSync(path.join(import.meta.dirname, "../migrations/0003_admin_2fa_enroll.sql"), "utf8");
 // RFC 6238 Appendix B test vector key ("12345678901234567890" in Base32).
 const TOTP_BASE32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const HEX_SECRET = Buffer.from(Uint8Array.from({ length: 32 }, (_, i) => i)).toString("hex");
@@ -662,6 +665,165 @@ test("admin 2FA gates /admin and /api/admin, resists CSRF/replays, locks after 5
 			);
 			assert.equal(res.status, i < 3 ? 401 : 429);
 		}
+	} finally {
+		raw.close();
+	}
+});
+
+test("QR encoder produces valid ISO/IEC 18004 structure and RS syndromes", () => {
+	// Verify RS generator against known ISO/IEC 18004 V1-L "HELLO WORLD" (or simple check: zero syndromes).
+	const msg = new Uint8Array([0x40, 0x54, 0x86, 0x56, 0xc6, 0xc6, 0xf2, 0x05, 0x76, 0xf7, 0x26, 0xc6, 0x40, 0xec, 0x11, 0xec, 0x11, 0xec, 0x11]);
+	const ec = rsComputeEc(msg, 7);
+	assert.equal(ec.length, 7);
+	// GF(256) syndrome check at roots alpha^0..alpha^6 must all equal 0.
+	const full = new Uint8Array(msg.length + ec.length);
+	full.set(msg, 0);
+	full.set(ec, msg.length);
+	const gfMul = (a: number, b: number) => {
+		let p = 0;
+		for (let i = 0; i < 8; i++) {
+			if (b & 1) p ^= a;
+			const hi = a & 0x80;
+			a = (a << 1) & 0xff;
+			if (hi) a ^= 0x1d;
+			b >>= 1;
+		}
+		return p;
+	};
+	let alpha = 1;
+	for (let r = 0; r < 7; r++) {
+		let val = 0;
+		for (let i = 0; i < full.length; i++) val = gfMul(val, alpha) ^ full[i]!;
+		assert.equal(val, 0, `RS syndrome non-zero at root ${r}`);
+		alpha = gfMul(alpha, 2);
+	}
+	// ISO/IEC 18004 format info for ECC-L mask 0 = 111011111000100 (0x77c4).
+	assert.equal(formatInfoBits(0), 0x77c4);
+
+	// Encode a realistic otpauth URI (fits cleanly in V5/V6-L).
+	const uri = buildOtpAuthUri("abdulhamidshaikh008@gmail.com", TOTP_BASE32);
+	const qr = encodeQr(uri);
+	assert.ok(qr.version >= 5 && qr.version <= 6);
+	assert.equal(qr.viewSize, qr.size + 8);
+	assert.ok(qr.path.startsWith("M") && qr.path.endsWith("z"));
+	// Top-left finder corners (0,0), (0,6), (6,0), (6,6), center (3,3) dark; (1,1) light; dark module (size-8,8) dark.
+	const at = (r: number, c: number) => qr.modules[r * qr.size + c];
+	assert.equal(at(0, 0), 1);
+	assert.equal(at(3, 3), 1);
+	assert.equal(at(1, 1), 0);
+	assert.equal(at(0, qr.size - 1), 1);
+	assert.equal(at(qr.size - 1, 0), 1);
+	assert.equal(at(qr.size - 8, 8), 1);
+	// Very long email still truncates cleanly to fit V6-L (<=134 B).
+	const longUri = buildOtpAuthUri("a".repeat(120) + "@example.com", TOTP_BASE32);
+	assert.ok(encodeQr(longUri).version <= 6);
+});
+
+test("self-serve D1 2FA enrollment encrypts secrets, gates /admin, and respects env precedence", async () => {
+	const { db, raw } = makeSqliteD1();
+	try {
+		const admins = readAdminEmails({ ADMIN_EMAILS: "owner@example.test" });
+		const adminCookie = await authCookieFor(adminSession);
+		const now = 1_766_810_000_000;
+
+		// Env secret cannot be overridden or disabled via UI (409)
+		const envTotp = readAdminTotpConfig({ ADMIN_TOTP_SECRET: TOTP_BASE32 });
+		assert.equal((await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/setup", { method: "POST", headers: { cookie: adminCookie, origin: "https://example.test" } }),
+			authEnv, admins, db, now, envTotp,
+		)).status, 409);
+
+		// Setup starts pending encrypted secret without enabling 2FA yet
+		const setupRes = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/setup", { method: "POST", headers: { cookie: adminCookie, origin: "https://example.test" } }),
+			authEnv, admins, db, now,
+		);
+		assert.equal(setupRes.status, 200);
+		const setup = await setupRes.json() as { secret: string; qr: { viewSize: number; path: string }; rotating: boolean };
+		assert.match(setup.secret, /^[A-Z2-7]{32}$/);
+		assert.equal(setup.rotating, false);
+		assert.ok(setup.qr.viewSize > 29 && setup.qr.path.startsWith("M"));
+
+		const rowBefore = raw.prepare("SELECT totp_enabled, totp_sealed, totp_pending_sealed FROM admin_2fa_guard WHERE sub = ?").get(adminSession.sub) as Record<string, unknown>;
+		assert.equal(rowBefore.totp_enabled, 0);
+		assert.equal(rowBefore.totp_sealed, null);
+		assert.ok(typeof rowBefore.totp_pending_sealed === "string" && !String(rowBefore.totp_pending_sealed).includes(setup.secret));
+
+		// Wrong code does not enable 2FA
+		const key = decodeBase32(setup.secret)!;
+		const validCode = await totpAtStep(key, Math.floor(now / 1000 / 30));
+		const wrongCode = String((Number(validCode) + 1) % 1_000_000).padStart(6, "0");
+		const badEnable = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/enable", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ code: wrongCode }),
+			}),
+			authEnv, admins, db, now,
+		);
+		assert.equal(badEnable.status, 401);
+
+		// Valid code enables 2FA, encrypts secret in D1, and returns unlocked cookie
+		const enableRes = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/enable", {
+				method: "POST",
+				headers: { cookie: adminCookie, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ code: validCode }),
+			}),
+			authEnv, admins, db, now,
+		);
+		assert.equal(enableRes.status, 200);
+		const twoFaCookie = enableRes.headers.getSetCookie().find((c) => c.startsWith("kw_admin_2fa="))!.split(";")[0]!;
+		const rowAfter = raw.prepare("SELECT totp_enabled, totp_sealed, totp_pending_sealed FROM admin_2fa_guard WHERE sub = ?").get(adminSession.sub) as Record<string, unknown>;
+		assert.equal(rowAfter.totp_enabled, 1);
+		assert.equal(rowAfter.totp_pending_sealed, null);
+		assert.ok(typeof rowAfter.totp_sealed === "string" && !String(rowAfter.totp_sealed).includes(setup.secret));
+
+		// Without 2FA cookie, /admin shows the 6-digit gate and rotating is blocked
+		const gateHtml = await (await handleAdminPage(
+			new Request("https://example.test/admin", { headers: { cookie: adminCookie } }),
+			authEnv, admins, now, { configured: false, key: null }, db,
+		)).text();
+		assert.match(gateHtml, /totp-code/);
+		assert.equal((await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/setup", { method: "POST", headers: { cookie: adminCookie, origin: "https://example.test" } }),
+			authEnv, admins, db, now,
+		)).status, 403);
+
+		// With 2FA cookie, dashboard shows 2FA active & Security button (no innerHTML)
+		const dash = await (await handleAdminPage(
+			new Request("https://example.test/admin", { headers: { cookie: `${adminCookie}; ${twoFaCookie}` } }),
+			authEnv, admins, now, { configured: false, key: null }, db,
+		)).text();
+		assert.match(dash, /2FA active/);
+		assert.match(dash, /btn-security/);
+		assert.match(dash, /btn-clear-logs/);
+		assert.ok(!dash.includes("innerHTML"));
+
+		// Disable requires a fresh next-step code (same step replay rejected!)
+		assert.equal((await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/disable", {
+				method: "POST",
+				headers: { cookie: `${adminCookie}; ${twoFaCookie}`, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ code: validCode }),
+			}),
+			authEnv, admins, db, now,
+		)).status, 401);
+
+		const nextTime = now + 30_000;
+		const nextCode = await totpAtStep(key, Math.floor(nextTime / 1000 / 30));
+		const disRes = await handleAdminApi(
+			new Request("https://example.test/api/admin/2fa/disable", {
+				method: "POST",
+				headers: { cookie: `${adminCookie}; ${twoFaCookie}`, origin: "https://example.test", "content-type": "application/json" },
+				body: JSON.stringify({ code: nextCode }),
+			}),
+			authEnv, admins, db, nextTime,
+		);
+		assert.equal(disRes.status, 200);
+		const rowDis = raw.prepare("SELECT totp_enabled, totp_sealed FROM admin_2fa_guard WHERE sub = ?").get(adminSession.sub) as Record<string, unknown>;
+		assert.equal(rowDis.totp_enabled, 0);
+		assert.equal(rowDis.totp_sealed, null);
 	} finally {
 		raw.close();
 	}

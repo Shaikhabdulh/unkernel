@@ -13,6 +13,38 @@ export interface AdminTotpConfig {
 	configured: boolean;
 	/** Decoded raw key bytes when valid; null when unset or invalid. */
 	key: Uint8Array | null;
+	/** Where the active secret originates. */
+	source?: "env" | "db" | "none";
+}
+
+/** Encode raw bytes into RFC 4648 Base32 (no padding). */
+export function encodeBase32(bytes: Uint8Array): string {
+	let bits = 0;
+	let value = 0;
+	let out = "";
+	for (let i = 0; i < bytes.length; i++) {
+		value = (value << 8) | bytes[i]!;
+		bits += 8;
+		while (bits >= 5) {
+			out += BASE32_ALPHA[(value >>> (bits - 5)) & 31];
+			bits -= 5;
+		}
+	}
+	if (bits > 0) out += BASE32_ALPHA[(value << (5 - bits)) & 31];
+	return out;
+}
+
+/** Generate a fresh 160-bit random Base32 TOTP secret. */
+export function generateTotpSecret(): string {
+	const bytes = new Uint8Array(20);
+	crypto.getRandomValues(bytes);
+	return encodeBase32(bytes);
+}
+
+/** Build a compact otpauth:// URI guaranteed to fit QR Versions 1..6-L (<=134 B). */
+export function buildOtpAuthUri(email: string, secretBase32: string): string {
+	const cleanLabel = encodeURIComponent(email.trim()).slice(0, 48);
+	return `otpauth://totp/unkernel:${cleanLabel}?secret=${secretBase32}&issuer=unkernel`;
 }
 
 /** Decode an RFC 4648 Base32 secret (case-insensitive, ignores spaces, hyphens, '='). */
@@ -35,13 +67,13 @@ export function decodeBase32(raw: string): Uint8Array | null {
 	return new Uint8Array(out);
 }
 
-/** Read ADMIN_TOTP_SECRET. Empty/unset disables 2FA; malformed fails closed. */
+/** Read ADMIN_TOTP_SECRET. Empty/unset disables env-level 2FA; malformed fails closed. */
 export function readAdminTotpConfig(env: Record<string, unknown> = {}): AdminTotpConfig {
 	const raw = typeof env.ADMIN_TOTP_SECRET === "string" ? env.ADMIN_TOTP_SECRET.trim() : "";
-	if (!raw) return { configured: false, key: null };
+	if (!raw) return { configured: false, key: null, source: "none" };
 	const key = decodeBase32(raw);
-	if (!key || key.byteLength < MIN_SECRET_BYTES) return { configured: true, key: null };
-	return { configured: true, key };
+	if (!key || key.byteLength < MIN_SECRET_BYTES) return { configured: true, key: null, source: "env" };
+	return { configured: true, key, source: "env" };
 }
 
 /** Compute the 6-digit HOTP/TOTP value for a given integer time step. */

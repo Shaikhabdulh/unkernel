@@ -256,18 +256,63 @@ export interface Admin2faGuardState {
 	fails: number;
 	lockedUntil: number;
 	lastStep: number;
+	totpEnabled: boolean;
+	totpSealed: string | null;
+	totpPendingSealed: string | null;
+	totpUpdatedAt: number | null;
 }
 
 export async function getAdmin2faGuard(db: D1DatabaseLike, sub: string): Promise<Admin2faGuardState> {
 	const row = await db.prepare(
-		`SELECT fails, locked_until, last_step FROM admin_2fa_guard WHERE sub = ?`,
-	).bind(sub).first<Record<string, number>>();
-	if (!row) return { fails: 0, lockedUntil: 0, lastStep: -1 };
+		`SELECT fails, locked_until, last_step, totp_enabled, totp_sealed, totp_pending_sealed, totp_updated_at
+		FROM admin_2fa_guard WHERE sub = ?`,
+	).bind(sub).first<Record<string, unknown>>();
+	if (!row) {
+		return {
+			fails: 0, lockedUntil: 0, lastStep: -1,
+			totpEnabled: false, totpSealed: null, totpPendingSealed: null, totpUpdatedAt: null,
+		};
+	}
 	return {
 		fails: Number(row.fails ?? 0),
 		lockedUntil: Number(row.locked_until ?? 0),
 		lastStep: Number(row.last_step ?? -1),
+		totpEnabled: Number(row.totp_enabled ?? 0) === 1,
+		totpSealed: typeof row.totp_sealed === "string" && row.totp_sealed ? row.totp_sealed : null,
+		totpPendingSealed: typeof row.totp_pending_sealed === "string" && row.totp_pending_sealed ? row.totp_pending_sealed : null,
+		totpUpdatedAt: row.totp_updated_at === null || row.totp_updated_at === undefined ? null : Number(row.totp_updated_at),
 	};
+}
+
+export async function setAdmin2faPending(db: D1DatabaseLike, sub: string, pendingSealed: string): Promise<void> {
+	await db.prepare(
+		`INSERT INTO admin_2fa_guard (sub, fails, locked_until, last_step, totp_enabled, totp_pending_sealed)
+		VALUES (?, 0, 0, -1, 0, ?)
+		ON CONFLICT(sub) DO UPDATE SET totp_pending_sealed = excluded.totp_pending_sealed`,
+	).bind(sub, pendingSealed).run();
+}
+
+export async function enableAdmin2fa(db: D1DatabaseLike, sub: string, sealed: string, step: number, now: number = Date.now()): Promise<void> {
+	await db.prepare(
+		`INSERT INTO admin_2fa_guard (sub, fails, locked_until, last_step, totp_enabled, totp_sealed, totp_pending_sealed, totp_updated_at)
+		VALUES (?, 0, 0, ?, 1, ?, NULL, ?)
+		ON CONFLICT(sub) DO UPDATE SET
+			fails = 0,
+			locked_until = 0,
+			last_step = MAX(admin_2fa_guard.last_step, excluded.last_step),
+			totp_enabled = 1,
+			totp_sealed = excluded.totp_sealed,
+			totp_pending_sealed = NULL,
+			totp_updated_at = excluded.totp_updated_at`,
+	).bind(sub, step, sealed, now).run();
+}
+
+export async function disableAdmin2fa(db: D1DatabaseLike, sub: string, now: number = Date.now()): Promise<void> {
+	await db.prepare(
+		`UPDATE admin_2fa_guard
+		SET totp_enabled = 0, totp_sealed = NULL, totp_pending_sealed = NULL, fails = 0, locked_until = 0, totp_updated_at = ?
+		WHERE sub = ?`,
+	).bind(now, sub).run();
 }
 
 export async function recordAdmin2faFailure(db: D1DatabaseLike, sub: string, now: number = Date.now()): Promise<Admin2faGuardState> {
