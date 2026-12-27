@@ -474,19 +474,46 @@ export function SessionProfiles() {
 							)}
 						</div>
 
-						<details className="rounded-lg border border-line bg-bg/30 px-3 py-2 text-[11.5px] leading-relaxed text-muted">
+						<details className="rounded-lg border border-line bg-bg/30 px-3 py-2.5 text-[11.5px] leading-relaxed text-muted">
 							<summary className="cursor-pointer select-none font-medium text-fg">Where backups live &amp; how limits work</summary>
-							<ul className="mt-2 list-disc space-y-1 pl-4">
-								<li>
-									<strong>Hidden Drive folder:</strong> saved in your private Google Drive App Data folder (<code>drive.appdata</code>), so they will not appear in <em>My Drive</em> and unkernel cannot read your personal files. View or delete them in <strong>Google Drive → Settings (⚙) → Manage apps → unkernel</strong>.
-								</li>
-								<li>
-									<strong>Storage &amp; quota:</strong> storage uses <strong>your own Google Drive quota</strong> (1 backup copy per profile; older copies are replaced). Auto-save uploads disk-only (<code>.kwsparse.gz</code>) without pausing Linux and uses <strong>0 API calls</strong> when nothing changed. Direct Google Drive API v3 has no hard daily request cap — it uses per-minute quota units (shared across app users, with a separate per-user cap). <strong>Every 15–30 min</strong> is recommended; if rate-limited or offline, auto-save pauses and retries automatically.
-								</li>
-								<li>
-									<strong>Before closing:</strong> changes made after the last auto-save stay safely in this browser&apos;s local OPFS disk until the next save.
-								</li>
-							</ul>
+							<div className="mt-2.5 overflow-x-auto">
+								<table className="w-full border-collapse text-left text-[11.5px]">
+									<thead>
+										<tr className="border-b border-line text-faint">
+											<th className="py-1 pr-3 font-medium">Item</th>
+											<th className="py-1 pr-3 font-medium">Belongs to</th>
+											<th className="py-1 font-medium">How it works / limit</th>
+										</tr>
+									</thead>
+									<tbody className="divide-y divide-line/60">
+										<tr>
+											<td className="py-1.5 pr-3 text-fg">Backup storage</td>
+											<td className="py-1.5 pr-3">Your Google Drive</td>
+											<td className="py-1.5">Uses your own Drive space (e.g. 15 GB free). 1 copy per profile; older copies are replaced.</td>
+										</tr>
+										<tr>
+											<td className="py-1.5 pr-3 text-fg">File location</td>
+											<td className="py-1.5 pr-3">Hidden app folder</td>
+											<td className="py-1.5">Stored in <code>drive.appdata</code> (not in <em>My Drive</em>). unkernel cannot read your personal files. Manage/delete in <strong>Drive → Settings (⚙) → Manage apps → unkernel</strong>.</td>
+										</tr>
+										<tr>
+											<td className="py-1.5 pr-3 text-fg">Per-user API limit</td>
+											<td className="py-1.5 pr-3">Your account</td>
+											<td className="py-1.5">~325,000 quota units/min per user. Unchanged disks cost <strong>0 API calls</strong>.</td>
+										</tr>
+										<tr>
+											<td className="py-1.5 pr-3 text-fg">Shared API limit</td>
+											<td className="py-1.5 pr-3">This app</td>
+											<td className="py-1.5">No flat daily cap on direct Drive API v3 (~1,000,000 units/min shared). <strong>15–30 min</strong> auto-save recommended; pauses &amp; retries automatically on HTTP <code>429</code> or offline.</td>
+										</tr>
+										<tr>
+											<td className="py-1.5 pr-3 text-fg">Setup &amp; privacy</td>
+											<td className="py-1.5 pr-3">Automatic</td>
+											<td className="py-1.5">No Google Cloud setup needed. Tokens stay outside Linux; changes between saves stay safely in this browser&apos;s local OPFS disk.</td>
+										</tr>
+									</tbody>
+								</table>
+							</div>
 						</details>
 					</div>
 				)}
