@@ -9,8 +9,24 @@
   <a href="#-run-it-from-the-terminal">CLI</a> ·
   <a href="#-how-it-works">How it works</a> ·
   <a href="#-benchmarks">Benchmarks</a> ·
-  <a href="#-use-it-from-javascript">JavaScript SDK</a>
+  <a href="#-use-it-from-javascript">JavaScript SDK</a> ·
+  <a href="#-multi-user-hosting--cloud-backup-fork">Multi-user &amp; Admin</a>
 </p>
+
+## ☁️ Multi-user Hosting & Cloud Backup (Fork)
+
+This fork (`Shaikhabdulh/unkernel`) deploys unkernel on **Cloudflare Workers with Static Assets + D1** with:
+
+- **Google OAuth 2.0 + PKCE login gate** (optional local mode still available)
+- **Isolated multi-user browser profiles** (`kwdata` default, `kwdata-u-<id>`) and portable `.kwsparse.gz` / `.kwprofile` backups
+- **Google Drive backup sync** (`drive.appdata` hidden app folder, `Off`/`15m` auto-save, SHA-256 skip-if-unchanged, **Suspend → Drive** dialog, floating loader pill)
+- **Same-origin `/release/**` and `/deb/**` proxies** so kernels, distros, and `apt` work cleanly on `*.workers.dev`
+- **Admin dashboard (`/admin`)** with **live users**, 24h activity chart, country breakdown, **self-serve QR code TOTP 2FA**, **8 single-use HMAC-SHA256 recovery keys**, 2FA-gated **Clear logs**, and zero-PII structured observability logs
+
+Start here:
+
+- **[docs/hosting.md](docs/hosting.md)** — Setup guide, storage/quota breakdown, `/admin` operations, and emergency 2FA reset
+- **[llm/index.md](llm/index.md)** — Full LLM context map (architecture, D1 schema, deployment runbook, ABI rules, status, and known quirks)
 
 unkernel is Linux 7.x built as a single wasm module with a real MMU. The
 kernel (syscalls, scheduler, memory management, ext4, TCP/IP) is compiled

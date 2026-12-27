@@ -98,6 +98,13 @@ Most "Linux in the browser" projects emulate a whole PC (faithful but slow), emu
 
 unkernel needs [JSPI](https://github.com/WebAssembly/js-promise-integration): Node 24.20+, Chrome / Edge 137+, Firefox 153+, or Safari 27+ (and any browser on iOS/iPadOS 27).
 
+## Multi-user Hosting & LLM Context (Fork)
+
+This fork (`Shaikhabdulh/unkernel`) adds optional Google OAuth + Drive `appDataFolder` backups, isolated multi-user profiles, same-origin `/release/**` and `/deb/**` proxies, structured zero-PII observability logs, and a 2FA-protected `/admin` dashboard (live users, QR TOTP setup, single-use recovery keys, 2FA-gated Clear logs) on Cloudflare Workers + D1.
+
+- [Multi-user Hosting & Admin Guide](./hosting.md) — Features, storage/quotas, self-hosting setup, and emergency 2FA reset
+- [LLM Context Index (`llm/index.md`)](../llm/index.md) — Complete indexed context covering architecture, deployment runbook, status, and known quirks
+
 ## Credits
 
 Made with ♥ by [Pooya Parsa](https://x.com/_pi0_) ([pi0](https://github.com/pi0)), sponsored by [▲ Vercel](https://vercel.com/open-source-program).
